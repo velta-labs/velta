@@ -6,8 +6,10 @@
 #include <std_msgs/msg/float32_multi_array.hpp>
 
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -50,6 +52,16 @@ public:
             static_cast<size_t>(declare_parameter<int>("n_action_steps", 0));
         cfg.seed = static_cast<uint32_t>(declare_parameter<int>("seed", 0));
 
+        const int max_stale_steps = declare_parameter<int>("max_stale_steps", 0);
+        if (max_stale_steps < 0) {
+            throw std::invalid_argument("max_stale_steps must be nonnegative");
+        }
+        cfg.max_stale_steps = static_cast<size_t>(max_stale_steps);
+        max_obs_age_ms_ = declare_parameter<double>("max_obs_age_ms", 200.0);
+        if (!std::isfinite(max_obs_age_ms_)) {
+            throw std::invalid_argument("max_obs_age_ms must be finite");
+        }
+
         async_mode_ = declare_parameter<bool>("async_inference", true);
         const double rate_hz = declare_parameter<double>("rate_hz", 50.0);
         const auto state_topic =
@@ -69,23 +81,25 @@ public:
             throw std::invalid_argument("rate_hz parameter must be positive");
         }
 
-        char err[256] = {};
         if (async_mode_) {
             async_runner_ = std::make_unique<velta::AsyncPolicyRunner>(cfg);
-            if (async_runner_->warmup(err, sizeof(err)) != VELTA_OK) {
-                throw std::runtime_error(std::string("Warm-up failed: ") + err);
-            }
         } else {
             sync_runner_ = std::make_unique<velta::PolicyRunner>(cfg);
-            if (sync_runner_->warmup(err, sizeof(err)) != VELTA_OK) {
-                throw std::runtime_error(std::string("Warm-up failed: ") + err);
-            }
         }
 
         const auto &info = policy_info();
+        if (info.has_tokens()) {
+            throw std::runtime_error("Unsupported input 'tokens': the node cannot supply token IDs");
+        }
+        char err[256] = {};
+        const velta_status st = async_mode_ ? async_runner_->warmup(err, sizeof(err))
+                                            : sync_runner_->warmup(err, sizeof(err));
+        if (st != VELTA_OK) {
+            throw std::runtime_error(std::string("Warm-up failed: ") + err);
+        }
         action_msg_.data.assign(info.action_dim(), 0.0f);
         state_scratch_.assign(info.state_dim(), 0.0f);
-        has_image_msg_.assign(info.num_cameras(), 0);
+        image_times_.resize(info.num_cameras());
 
         RCLCPP_INFO(
             get_logger(),
@@ -139,11 +153,15 @@ public:
     }
 
 private:
+    using Clock = std::chrono::steady_clock;
+    using ReceiptTime = std::optional<Clock::time_point>;
+
     const velta::PolicyRunner &policy_info() const noexcept {
         return async_mode_ ? async_runner_->runner() : *sync_runner_;
     }
 
     void on_joint_state(const sensor_msgs::msg::JointState &msg) {
+        const auto received = Clock::now();
         if (msg.position.size() < state_scratch_.size()) {
             RCLCPP_WARN_THROTTLE(
                 get_logger(), *get_clock(), 5000,
@@ -159,10 +177,11 @@ private:
         } else {
             sync_runner_->set_state(state_scratch_.data(), state_scratch_.size());
         }
-        has_state_msg_ = true;
+        state_time_ = received;
     }
 
     void on_image(size_t cam_idx, const sensor_msgs::msg::Image &msg) {
+        const auto received = Clock::now();
         const bool is_rgb8 = (msg.encoding == "rgb8");
         const bool is_bgr8 = (msg.encoding == "bgr8");
         if (!is_rgb8 && !is_bgr8) {
@@ -195,39 +214,71 @@ private:
                 cam_idx, msg.width, msg.height);
             return;
         }
-        has_image_msg_[cam_idx] = 1;
+        image_times_[cam_idx] = received;
+    }
+
+    bool observations_ready() {
+        const auto now = Clock::now();
+        const auto expired = [&](const ReceiptTime &time) {
+            return time && max_obs_age_ms_ > 0.0 &&
+                   now - *time > std::chrono::duration<double, std::milli>(max_obs_age_ms_);
+        };
+        bool ready = !policy_info().has_state() || state_time_.has_value();
+        if (expired(state_time_)) {
+            RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000,
+                                  "Joint state timed out, withholding actions");
+            ready = false;
+        }
+        for (size_t i = 0; i < image_times_.size(); ++i) {
+            if (!image_times_[i]) {
+                ready = false;
+            } else if (expired(image_times_[i])) {
+                RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000,
+                                      "Camera %zu timed out, withholding actions", i);
+                ready = false;
+            }
+        }
+        if (!ready && observations_active_) {
+            // Discard queued actions, history and in-flight results from before the gap.
+            if (async_mode_) async_runner_->reset();
+            else sync_runner_->reset();
+        }
+        observations_active_ = ready;
+        return ready;
     }
 
     void on_control_tick() {
-        if (policy_info().has_state() && !has_state_msg_) return;
-        for (uint8_t ready : has_image_msg_) {
-            if (!ready) return;
-        }
-        if (async_mode_) {
-            bool stale = false;
-            velta_status st = VELTA_OK;
-            if (async_runner_->poll_step(action_msg_.data.data(), &stale, &st)) {
-                action_pub_->publish(action_msg_);
-            }
-            if (st != VELTA_OK) {
-                RCLCPP_ERROR_THROTTLE(
-                    get_logger(), *get_clock(), 1000,
-                    "Async velta_run failed (%d)", static_cast<int>(st));
-            }
-            return;
-        }
+        if (!observations_ready()) return;
 
         char err[256] = {};
-        bool ran = false;
-        const velta_status st =
-            sync_runner_->step(action_msg_.data.data(), &ran, err, sizeof(err));
+        velta_status st = VELTA_OK;
+        bool stale = false;
+        bool produced = true;
+        if (async_mode_) {
+            produced = async_runner_->poll_step(action_msg_.data.data(), &stale, &st);
+        } else {
+            st = sync_runner_->step(action_msg_.data.data(), nullptr, err, sizeof(err));
+        }
         if (st != VELTA_OK) {
             RCLCPP_ERROR_THROTTLE(
-                get_logger(), *get_clock(), 1000, "velta_run failed (%d): %s",
+                get_logger(), *get_clock(), 1000, "Policy inference failed (%d) %s",
                 static_cast<int>(st), err);
             return;
         }
-        action_pub_->publish(action_msg_);
+        if (!produced) {
+            if (stale) {
+                RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000,
+                                      "Action chunk exhausted, withholding actions");
+            }
+            return;
+        }
+        if (!velta::detail::finite_actions(action_msg_.data.data(), action_msg_.data.size())) {
+            RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000,
+                                  "Non-finite action, withholding actions");
+            return;
+        }
+        // A synchronous inference or a delayed tick can cross the observation deadline.
+        if (observations_ready()) action_pub_->publish(action_msg_);
     }
 
     bool async_mode_ = true;
@@ -235,8 +286,10 @@ private:
     std::unique_ptr<velta::AsyncPolicyRunner> async_runner_;
     std::vector<float> state_scratch_;
     std_msgs::msg::Float32MultiArray action_msg_;
-    bool has_state_msg_ = false;
-    std::vector<uint8_t> has_image_msg_;
+    double max_obs_age_ms_ = 200.0;
+    ReceiptTime state_time_;
+    std::vector<ReceiptTime> image_times_;
+    bool observations_active_ = false;
 
     rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr action_pub_;
     rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr state_sub_;

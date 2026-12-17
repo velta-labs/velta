@@ -31,7 +31,7 @@ source install/setup.bash
 
 ## Run
 
-Export any policy to a `.velta` file:
+Export a supported policy to a `.velta` file:
 
 ```bash
 velta export lerobot ./my-checkpoint -o policy.velta --arithmetic bf16-int8
@@ -56,6 +56,14 @@ ros2 run velta_policy_node velta_policy_node --ros-args \
   -p "image_topics:=['/cam_top/image_raw','/cam_wrist/image_raw']"
 ```
 
+### Startup checks and safe stopping
+
+The runner binds `observation.state`, three-channel `observation.images.*` cameras, generated `noise`, and `int32` `tokens`. Only unnamed inputs can use the positional state and camera fallback. Startup fails with the input index and available name for any unbound tensor, including `observation.environment_state`. The ROS 2 node also rejects `tokens` because it has no source of token IDs. Custom C++ integrations can call `set_tokens()` on the runner. Call async `warmup()` before the first `poll_step()`.
+
+The node waits for the first valid message from every required sensor. It measures age from local receipt with a steady clock, independently for joint state and each camera. A timeout discards observation history, queued actions and outstanding predictions. Publication resumes once all required observations are fresh and a new prediction is ready.
+
+Inference errors, non-finite actions and exhausted repeat budgets also stop publication and produce throttled error logs. **Stopping publication sends no brake or zero command.** Configure the downstream controller to stop safely if commands cease.
+
 ### Parameters
 
 | Parameter | Default | Description |
@@ -67,6 +75,8 @@ ros2 run velta_policy_node velta_policy_node --ros-args \
 | `async_inference` | `true` | Run `velta_run` on a background thread with double-buffered chunk handoff |
 | `rate_hz` | `50.0` | Control loop frequency in Hz |
 | `n_action_steps` | `0` | Actions consumed per predicted chunk (`0` uses embedded metadata or full chunk) |
+| `max_obs_age_ms` | `200.0` | Maximum age in milliseconds of each required observation. Values ≤ 0 disable the timeout but still require the first message. |
+| `max_stale_steps` | `0` | Maximum additional async ticks that may repeat the last action while waiting for a new chunk. Zero stops publication immediately at exhaustion. |
 | `seed` | `0` | PRNG seed for policies with a `noise` input |
 | `state_topic` | `/joint_states` | `sensor_msgs/msg/JointState` input topic |
 | `image_topic` | `/camera/image_raw` | Single-camera `sensor_msgs/msg/Image` topic (`rgb8`/`bgr8`) |

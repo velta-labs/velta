@@ -3,7 +3,6 @@
 #include "velta.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstddef>
@@ -27,6 +26,8 @@ struct RunnerConfig {
     // Number of actions to consume from each predicted chunk (0 = use metadata or full chunk).
     size_t n_action_steps = 0;
     uint32_t seed = 0;
+    // Maximum extra async ticks that may repeat the last action of an exhausted chunk.
+    size_t max_stale_steps = 0;
 };
 
 struct ImageShape {
@@ -66,18 +67,24 @@ inline bool parse_json_uint(const char *json, const char *key, size_t *out) noex
         if (*p != ':') continue;
         ++p;
         while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
-        if (*p < '0' || *p > '9') continue;
+        if (*p < '1' || *p > '9') return false;
         size_t val = 0;
         while (*p >= '0' && *p <= '9') {
-            val = val * 10 + static_cast<size_t>(*p - '0');
+            const size_t d = static_cast<size_t>(*p - '0');
+            if (val > (SIZE_MAX - d) / 10) return false;
+            val = val * 10 + d;
             ++p;
         }
-        if (val > 0) {
-            *out = val;
-            return true;
-        }
+        if (*p && *p != ' ' && *p != '\t' && *p != '\n' && *p != '\r' &&
+            *p != ',' && *p != '}' && *p != ']') return false;
+        *out = val;
+        return true;
     }
     return false;
+}
+
+inline bool finite_actions(const float *data, size_t count) noexcept {
+    return std::all_of(data, data + count, [](float x) { return std::isfinite(x); });
 }
 
 // Convert HWC uint8 RGB/BGR into CHW float32 [0, 1], with zero-alloc bilinear resize if needed.
@@ -207,7 +214,7 @@ public:
         // Fall back to positional inputs for unnamed compiled models.
         if (state_idx_ == kNone) {
             for (size_t i = 0; i < n_in; ++i) {
-                if (is_camera_input(i) || i == noise_idx_ || i == tokens_idx_) continue;
+                if (velta_program_input_name(program_.get(), i)) continue;
                 if (in_infos_[i].dtype == VELTA_DTYPE_F32 &&
                     (in_infos_[i].ndim == 2 || in_infos_[i].ndim == 3)) {
                     state_idx_ = i;
@@ -217,12 +224,21 @@ public:
         }
         if (cameras_.empty()) {
             for (size_t i = 0; i < n_in; ++i) {
-                if (i == state_idx_ || i == noise_idx_ || i == tokens_idx_) continue;
+                if (velta_program_input_name(program_.get(), i)) continue;
                 if (in_infos_[i].dtype == VELTA_DTYPE_F32 &&
                     (in_infos_[i].ndim == 4 || in_infos_[i].ndim == 5)) {
                     add_camera("camera_" + std::to_string(cameras_.size()), i, in_infos_[i]);
                 }
             }
+        }
+
+        for (size_t i = 0; i < n_in; ++i) {
+            if (i == state_idx_ || i == noise_idx_ || i == tokens_idx_ || is_camera_input(i)) {
+                continue;
+            }
+            const char *name = velta_program_input_name(program_.get(), i);
+            throw std::runtime_error("Unsupported policy input " + std::to_string(i) +
+                                     (name ? " '" + std::string(name) + "'" : " (unnamed)"));
         }
 
         if (state_idx_ != kNone) {
@@ -423,6 +439,8 @@ public:
     // Execute one raw inference pass and return a pointer to the (chunk_size x action_dim) chunk.
     velta_status predict_chunk(const float **chunk_out, char *err = nullptr,
                                size_t err_cap = 0) noexcept {
+        // A raw prediction overwrites the same buffer used by step's validated queue.
+        queue_pos_ = n_action_steps_;
         if (noise_idx_ != kNone) fill_noise();
         velta_status st =
             velta_run(ctx_.get(), in_ptrs_.data(), out_ptrs_.data(), err, err_cap);
@@ -443,6 +461,9 @@ public:
             const float *chunk = nullptr;
             velta_status st = predict_chunk(&chunk, err, err_cap);
             if (st != VELTA_OK) return st;
+            if (!detail::finite_actions(chunk, chunk_size_ * action_dim_)) {
+                return VELTA_ERR_RUNTIME;
+            }
             queue_pos_ = 0;
             ran = true;
         }
@@ -469,6 +490,9 @@ private:
         if (t.dtype != VELTA_DTYPE_F32 || t.shape[0] != 1) {
             throw std::runtime_error(
                 "Image input '" + name + "' must be float32 with batch size 1");
+        }
+        if ((t.ndim == 4 && t.shape[1] != 3) || (t.ndim == 5 && t.shape[2] != 3)) {
+            throw std::runtime_error("Image input '" + name + "' must have three channels");
         }
         if (t.ndim == 4) {
             cameras_.push_back(
@@ -542,7 +566,7 @@ public:
         : runner_(cfg),
           active_chunk_(runner_.chunk_size() * runner_.action_dim(), 0.0f),
           pending_chunk_(runner_.chunk_size() * runner_.action_dim(), 0.0f),
-          last_action_(runner_.action_dim(), 0.0f) {
+          max_stale_steps_(cfg.max_stale_steps) {
         staged_in_.resize(runner_.in_storage_.size());
         for (size_t i = 0; i < staged_in_.size(); ++i) {
             staged_in_[i].assign(runner_.in_storage_[i].size(), 0);
@@ -566,18 +590,20 @@ public:
 
     velta_status warmup(char *err = nullptr, size_t err_cap = 0) {
         std::lock_guard<std::mutex> lock(obs_mu_);
+        // The first poll transfers exclusive use of the context and PRNG to the worker.
+        if (started_) return VELTA_ERR_INVALID_ARG;
         return runner_.warmup(err, err_cap);
     }
 
     void reset() {
-        {
-            std::lock_guard<std::mutex> obs_lock(obs_mu_);
-            runner_.reset();
-        }
+        std::lock_guard<std::mutex> obs_lock(obs_mu_);
         std::lock_guard<std::mutex> lock(mu_);
+        runner_.reset();
         has_active_chunk_ = false;
         has_pending_chunk_ = false;
         queue_pos_ = 0;
+        stale_ticks_ = 0;
+        last_status_ = VELTA_OK;
         ++epoch_;
     }
 
@@ -597,74 +623,57 @@ public:
         return runner_.set_tokens(ids, count);
     }
 
-    // Non-blocking control tick. Returns true if an action was written to action_out
-    // (false only before the very first inference chunk completes).
-    // Triggers background inference whenever a new chunk is needed and the worker is idle.
+    // Returns false while waiting, on error, or after the repeat budget is spent.
+    // stale_out marks an exhausted chunk, including ticks when no repeat is allowed.
     bool poll_step(float *action_out, bool *stale_out = nullptr,
                    velta_status *last_err_out = nullptr) {
         if (!action_out) return false;
         const size_t adim = runner_.action_dim();
         const size_t nsteps = runner_.n_action_steps();
 
-        {
-            std::lock_guard<std::mutex> obs_lock(obs_mu_);
-            runner_.commit_observation();
+        std::lock_guard<std::mutex> obs_lock(obs_mu_);
+        started_ = true;
+        runner_.commit_observation();
+
+        std::lock_guard<std::mutex> lock(mu_);
+        if (has_pending_chunk_ && (!has_active_chunk_ || queue_pos_ >= nsteps)) {
+            active_chunk_.swap(pending_chunk_);
+            has_active_chunk_ = true;
+            has_pending_chunk_ = false;
+            queue_pos_ = 0;
+            stale_ticks_ = 0;
         }
 
-        bool need_trigger = false;
+        const bool stale = has_active_chunk_ && queue_pos_ >= nsteps;
         bool produced = false;
-        bool stale = false;
-        {
-            std::lock_guard<std::mutex> lock(mu_);
-            if (last_err_out) *last_err_out = last_status_;
-
-            if (has_pending_chunk_ && (!has_active_chunk_ || queue_pos_ >= nsteps)) {
-                active_chunk_.swap(pending_chunk_);
-                has_active_chunk_ = true;
-                has_pending_chunk_ = false;
-                queue_pos_ = 0;
-            }
-
-            if (has_active_chunk_) {
-                if (queue_pos_ < nsteps) {
-                    const float *src = active_chunk_.data() + queue_pos_ * adim;
-                    std::memcpy(action_out, src, adim * sizeof(float));
-                    std::memcpy(last_action_.data(), src, adim * sizeof(float));
-                    ++queue_pos_;
-                    produced = true;
-                } else {
-                    std::memcpy(action_out, last_action_.data(), adim * sizeof(float));
-                    produced = true;
-                    stale = true;
-                }
-            }
-
-            // Prefetch next chunk once half the active chunk is consumed (or immediately if none).
-            const size_t prefetch_at = nsteps > 1 ? (nsteps / 2) : 0;
-            if (!busy_ && !has_pending_chunk_ &&
-                (!has_active_chunk_ || queue_pos_ >= prefetch_at)) {
-                need_trigger = true;
+        if (last_status_ == VELTA_OK && has_active_chunk_ &&
+            (!stale || stale_ticks_ < max_stale_steps_)) {
+            const size_t index = stale ? nsteps - 1 : queue_pos_;
+            const float *src = active_chunk_.data() + index * adim;
+            if (detail::finite_actions(src, adim)) {
+                std::memcpy(action_out, src, adim * sizeof(float));
+                if (stale) ++stale_ticks_;
+                else ++queue_pos_;
+                produced = true;
+            } else {
+                last_status_ = VELTA_ERR_RUNTIME;
+                has_active_chunk_ = false;
             }
         }
 
-        if (need_trigger) {
-            {
-                std::lock_guard<std::mutex> obs_lock(obs_mu_);
-                std::lock_guard<std::mutex> lock(mu_);
-                if (!busy_ && !has_pending_chunk_) {
-                    for (size_t i = 0; i < staged_in_.size(); ++i) {
-                        std::memcpy(staged_in_[i].data(),
-                                    runner_.in_storage_[i].data(),
-                                    staged_in_[i].size());
-                    }
-                    req_epoch_ = epoch_;
-                    busy_ = true;
-                    has_request_ = true;
-                }
+        // Continue requesting fresh predictions even while output is suppressed.
+        if (!busy_ && !has_pending_chunk_ && (!has_active_chunk_ || queue_pos_ >= nsteps / 2)) {
+            for (size_t i = 0; i < staged_in_.size(); ++i) {
+                std::memcpy(staged_in_[i].data(), runner_.in_storage_[i].data(),
+                            staged_in_[i].size());
             }
+            req_epoch_ = epoch_;
+            busy_ = true;
+            has_request_ = true;
             cv_.notify_one();
         }
 
+        if (last_err_out) *last_err_out = last_status_;
         if (stale_out) *stale_out = stale;
         return produced;
     }
@@ -699,17 +708,27 @@ private:
             }
 
             char err[256] = {};
-            const velta_status st = velta_run(
+            velta_status st = velta_run(
                 runner_.ctx_.get(), worker_ptrs.data(),
                 runner_.out_ptrs_.data(), err, sizeof(err));
 
+            const float *src = reinterpret_cast<const float *>(
+                runner_.out_storage_[runner_.action_out_idx_].data());
+            if (st == VELTA_OK && !detail::finite_actions(src, chunk_floats)) {
+                st = VELTA_ERR_RUNTIME;
+            }
+
             std::lock_guard<std::mutex> lock(mu_);
-            last_status_ = st;
-            if (st == VELTA_OK && my_epoch == epoch_) {
-                const float *src = reinterpret_cast<const float *>(
-                    runner_.out_storage_[runner_.action_out_idx_].data());
-                std::memcpy(pending_chunk_.data(), src, chunk_floats * sizeof(float));
-                has_pending_chunk_ = true;
+            if (my_epoch == epoch_) {
+                last_status_ = st;
+                if (st == VELTA_OK) {
+                    std::memcpy(pending_chunk_.data(), src, chunk_floats * sizeof(float));
+                    has_pending_chunk_ = true;
+                } else {
+                    // A failed prefetch invalidates even the unconsumed active actions.
+                    has_active_chunk_ = false;
+                    has_pending_chunk_ = false;
+                }
             }
             busy_ = false;
         }
@@ -724,7 +743,9 @@ private:
     std::vector<std::vector<uint8_t>> staged_in_;
     std::vector<float> active_chunk_;
     std::vector<float> pending_chunk_;
-    std::vector<float> last_action_;
+    const size_t max_stale_steps_;
+    size_t stale_ticks_ = 0;
+    bool started_ = false;  // Protected by obs_mu_ for the lifetime of the runner.
 
     size_t queue_pos_ = 0;
     uint64_t epoch_ = 0;
