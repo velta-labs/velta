@@ -62,9 +62,10 @@ For single-input models, you can also pass a layer list as accepted by `x.sequen
 | Linear | Applied on the last axis at every leading position |
 | Conv2d, Conv1d | Zero padding; `groups` divides input and output channels (includes depthwise). PyTorch `Conv1d` lowers to `(1, K)` `Conv2d` |
 | BatchNorm1d, BatchNorm2d | Eval mode with running stats (float64 fold -> float32). `BatchNorm2d` folds into an immediately preceding `Conv2d` (branching requires separate convs); `BatchNorm1d` lowers to channel-wise affine `mul + add` on `(1, C)` or `(1, C, T)` |
-| MaxPool2d | Stride defaults to kernel; padding ≤ `kernel // 2` per side; no `ceil_mode` or indices; padding never wins; NaNs propagate |
+| MaxPool2d, AvgPool2d | Stride defaults to kernel; padding ≤ `kernel // 2` per side; no `ceil_mode` or indices; `MaxPool2d` ignores padding and propagates NaNs; PyTorch `AvgPool2d` lowers to depthwise `Conv2d` (`count_include_pad=True` when padded, `divisor_override=None`) |
 | Global average | Mean over spatial axes `(2, 3)`, optional `keepdim=True` |
-| LayerNorm, RMSNorm, GroupNorm | Last axis for LayerNorm/RMSNorm; PyTorch `GroupNorm` lowers to `Reshape -> LayerNorm -> Reshape` + affine |
+| Interpolate, Upsample | PyTorch `F.interpolate` and `nn.Upsample` (`nearest`, 3D `linear`, 4D `bilinear`, `antialias=False`) lower to exact separable `Linear` maps (spatial dims ≤ 2048) |
+| LayerNorm, RMSNorm, GroupNorm | Last axis for LayerNorm/RMSNorm (`nn.LayerNorm`, `F.layer_norm`); PyTorch `GroupNorm` / `F.group_norm` lower to `Reshape -> LayerNorm -> Reshape` + affine |
 | ReLU, ReLU6, SiLU, Mish, Tanh, GELU, Sigmoid, Hardswish, Hardsigmoid, Clamp | GELU supports `approximate="none"` (erf) and `"tanh"`. PyTorch `Sigmoid` lowers via `tanh`; `Hardswish`/`Hardsigmoid` lower via `relu6`; `clamp(min, max)` supports finite scalar bounds |
 | Dropout | Eval mode only, Python float `p` in `[0, 1]`; omitted from graph |
 | `+`, `-`, `*`, `/`, unary `-` | Float tensors (including frozen constants), NumPy broadcasting; PyTorch accepts finite float/int scalars on `+`, `-`, `*`, and nonzero scalar divisors on `/` (no `alpha`) |
@@ -75,7 +76,7 @@ For single-input models, you can also pass a layer list as accepted by `x.sequen
 | Embedding | Frozen `(V, E)` table maps `ids` to `(*ids.shape, E)`; every index must lie in `[0, V)`, including padding |
 
 **PyTorch forms:**
-- `Conv2d` padding: int, `(H, W)`, `"valid"`, or stride-1 `"same"` (extra pad bottom/right). Pooling: `MaxPool2d`, `F.max_pool2d`, `AdaptiveAvgPool2d(1)`, `F.adaptive_avg_pool2d(x, 1)`, `x.mean((2, 3))`.
+- `Conv2d` padding: int, `(H, W)`, `"valid"`, or stride-1 `"same"` (extra pad bottom/right). Pooling & resizing: `MaxPool2d`, `F.max_pool2d`, `AvgPool2d`, `F.avg_pool2d`, `AdaptiveAvgPool2d(1)`, `F.adaptive_avg_pool2d(x, 1)`, `x.mean((2, 3))`, `F.interpolate`, `nn.Upsample`.
 - Elementwise: modules, `F.*`, `torch.{relu,tanh,neg,add,mul,le}`, and tensor methods `{relu,tanh,neg,add,le}`. `nn.Identity` is omitted.
 - In-place `ReLU`, `ReLU6`, `SiLU`, `Mish`, `Hardswish`, `Hardsigmoid`, `+=`, `-=`, `*=`, and `/=` require a fresh intermediate with one consumer; arithmetic updates cannot change shape.
 - Movement and embedding: `reshape`, `view`, `flatten`, `permute`, `transpose`, `unsqueeze`, unchanged-shape `expand`, `torch.cat`, `nn.Embedding`, `F.embedding` (`max_norm=None`, `sparse=False`).

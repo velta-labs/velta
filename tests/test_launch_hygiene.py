@@ -51,6 +51,7 @@ class TestLaunchHygiene(unittest.TestCase):
     def test_documentation_links(self):
         documents = [
             ROOT / "README.md",
+            ROOT / "CHANGELOG.md",
             ROOT / "CONTRIBUTING.md",
             ROOT / "AGENTS.md",
             *ROOT.glob("docs/*.md"),
