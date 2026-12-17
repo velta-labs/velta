@@ -77,7 +77,7 @@ For single-input models, you can also pass a layer list as accepted by `x.sequen
 **PyTorch forms:**
 - `Conv2d` padding: int, `(H, W)`, `"valid"`, or stride-1 `"same"` (extra pad bottom/right). Pooling: `MaxPool2d`, `F.max_pool2d`, `AdaptiveAvgPool2d(1)`, `F.adaptive_avg_pool2d(x, 1)`, `x.mean((2, 3))`.
 - Elementwise: modules, `F.*`, `torch.{relu,tanh,neg,add,mul,le}`, and tensor methods `{relu,tanh,neg,add,le}`. `nn.Identity` is omitted.
-- In-place `ReLU`, `ReLU6`, `SiLU`, `Mish`, `+=`, and `*=` require a fresh intermediate with one consumer; arithmetic updates cannot change shape.
+- In-place `ReLU`, `ReLU6`, `SiLU`, `Mish`, `Hardswish`, `Hardsigmoid`, `+=`, `-=`, `*=`, and `/=` require a fresh intermediate with one consumer; arithmetic updates cannot change shape.
 - Movement and embedding: `reshape`, `view`, `flatten`, `permute`, `transpose`, `unsqueeze`, unchanged-shape `expand`, `torch.cat`, `nn.Embedding`, `F.embedding` (`max_norm=None`, `sparse=False`).
 
 **tinygrad forms:**
@@ -143,6 +143,12 @@ Platform wheels bundle `libvelta.so.1` (`libvelta.1.dylib` on macOS) and `velta-
 
 ## C++ and ROS 2
 
+Install `velta.h`, `libvelta`, `velta-run`, `velta.pc` (pkg-config), and `VeltaConfig.cmake` (`find_package(Velta REQUIRED)` exporting `Velta::velta`):
+
+```sh
+make -C runtime install PREFIX=/usr/local
+```
+
 Build and run the standalone [C++17 example](../examples/cpp_minimal.cpp) with zero Python:
 
 ```sh
@@ -152,7 +158,7 @@ examples/cpp_minimal model.velta --mode exact --device cpu --threads 1 --samples
 
 It allocates zeroed buffers (with consecutive indices for 1D `int32` inputs), runs one warm-up, and prints mean/max latency. Replace buffer initialization with real observations in production.
 
-In a ROS 2 node, store `velta_program *`, `velta_ctx *`, buffers (sized from `velta_program_input_info` / `velta_program_output_info`), and the error buffer as class members. Warm up once in the constructor so the timer callback runs with zero CPU heap allocations:
+For ROS 2 (`rclcpp`), see the buildable multi-camera [`examples/ros2_velta_node/`](../examples/ros2_velta_node/README.md) package (zero heap allocation inside the control timer callback, automatic action-chunk queuing, and `find_package(Velta)` support). In custom C++ nodes, store `velta_program *`, `velta_ctx *`, buffers (sized from `velta_program_input_info` / `velta_program_output_info`), and the error buffer as class members, and warm up once in the constructor:
 
 ```cpp
 // In node constructor, after loading program and allocating input/output buffers:

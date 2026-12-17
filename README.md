@@ -21,8 +21,8 @@
 Velta compiles a PyTorch or tinygrad model into one `.velta` file and runs it with a zero-dependency C11 runtime (`libvelta`, `velta-run`) or from Python with NumPy alone. No framework at deployment time, no hand-written C++ ports, and no heap allocations inside the CPU control loop.
 
 - **Whole robot policies in one file.** Export LeRobot ACT, Diffusion Policy, SmolVLA, PI0, and PI0.5 checkpoints—including image preprocessing, normalization, shared vision backbones, and unrolled flow/diffusion steps—into one self-describing `.velta` file.
-- **Exact and fast modes on the same file.** `exact` matches the specified [BF16/INT8 arithmetic](docs/arithmetic.md) bit for bit across x86, ARM64, CUDA, and Apple Metal. `fast` enables AVX-VNNI, NEON FMA, CUDA Tensor Cores, and Metal SIMD-group matrices.
-- **Small footprint.** 8-bit weights cut parameter size ~4× (draft 4-bit cuts eligible linear layers ~8×). Linux CPU wheels stay under 1 MiB, macOS ARM64 wheels bundle Metal, and `velta-run` needs no Python at all.
+- **Exact and fast modes on the same file.** `exact` matches the specified [BF16/INT8 arithmetic](docs/arithmetic.md) bit for bit across x86, ARM64, CUDA, and Apple Metal. `fast` enables AVX-VNNI, ARM64 DotProd (`sdot`) and NEON FMA, CUDA Tensor Cores, and Metal SIMD-group matrices.
+- **Small footprint.** 8-bit weights cut parameter size ~4× (draft 4-bit cuts eligible linear layers ~8×). Multi-threading uses a built-in C11 `pthread` worker pool (no `libgomp` or `libomp` dependency), Linux CPU wheels stay under 1 MiB, macOS ARM64 wheels bundle Metal, and `velta-run` needs no Python at all.
 
 The [v1 binary format](docs/architecture.md#the-velta-file) is in active pre-1.0 refinement (`0.1.0`). Policy files embed named inputs, outputs, and `n_action_steps` so `velta.lerobot.VeltaPolicy` can load a file without consulting the original training repo.
 
@@ -127,7 +127,7 @@ velta_ctx_free(ctx);
 velta_free(p);
 ```
 
-See [`examples/cpp_minimal.cpp`](examples/cpp_minimal.cpp) for a complete C++17 control loop and the [ROS 2 integration sketch](docs/reference.md#c-and-ros-2).
+Install headers, library, `velta.pc`, and CMake `Velta::velta` config with `make -C runtime install PREFIX=/usr/local`. See [`examples/cpp_minimal.cpp`](examples/cpp_minimal.cpp) for a standalone C++17 runner and [`examples/ros2_velta_node/`](examples/ros2_velta_node/README.md) for a buildable multi-camera ROS 2 (`rclcpp`) policy node.
 
 ## Performance
 
@@ -175,7 +175,7 @@ Earlier evaluations with preprocessing and postprocessing outside the compiled g
 | Family | Verified models |
 |---|---|
 | Robot policies | [ACT](examples/act.py) (single and multi-camera), [Diffusion Policy](examples/diffusion.py), [SmolVLA](examples/smolvla.py), [PI0 / PI0.5](examples/pi0.py), [FetchReach](examples/fetch_reach.py) |
-| Image classifiers | MobileNetV2, ResNet-18, RegNetX-400MF, ViT-B/16 |
+| Image classifiers | MobileNetV2, MobileNetV3, ResNet-18, RegNetX-400MF, ViT-B/16 |
 | Language models | SmolLM2-135M, GPT-2, OPT-125M, Qwen2.5-0.5B |
 
 Any static-shape PyTorch or tinygrad model built from the [supported operations](docs/reference.md#supported-operations) compiles.
@@ -183,9 +183,9 @@ Any static-shape PyTorch or tinygrad model built from the [supported operations]
 | Hardware | Support |
 |---|---|
 | x86-64 CPUs (AVX2, FMA, AVX-VNNI) | `exact` and `fast` (INT8 & INT4), automatic AVX-VNNI dispatch |
-| NVIDIA GPUs (CUDA `sm_86`, `sm_87`) | `exact` and `fast` (INT8 & INT4), verified on RTX 3090 |
-| Apple silicon (macOS 15+, NEON & Metal) | `exact` and `fast` (INT8 & INT4) on CPU and Metal GPU, verified on Apple M5 |
-| Linux ARM64 CPUs (Raspberry Pi, Jetson) | NEON `exact` and `fast` (INT8 & INT4), verified on Raspberry Pi 4 |
+| NVIDIA GPUs (CUDA `sm_80`–`sm_90` + PTX) | `exact` and `fast` (INT8 & INT4), verified on RTX 3090 |
+| Apple silicon (macOS 15+, NEON/DotProd & Metal) | `exact` and `fast` (INT8 & INT4, `sdot` CPU & Metal GPU), verified on Apple M5 |
+| Linux ARM64 CPUs (Raspberry Pi, Jetson) | NEON & DotProd (`sdot`) `exact` and `fast` (INT8 & INT4), verified on Raspberry Pi 4 |
 
 ## Documentation
 
