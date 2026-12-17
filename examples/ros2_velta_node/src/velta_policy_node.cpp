@@ -50,6 +50,7 @@ public:
             static_cast<size_t>(declare_parameter<int>("n_action_steps", 0));
         cfg.seed = static_cast<uint32_t>(declare_parameter<int>("seed", 0));
 
+        async_mode_ = declare_parameter<bool>("async_inference", true);
         const double rate_hz = declare_parameter<double>("rate_hz", 50.0);
         const auto state_topic =
             declare_parameter<std::string>("state_topic", "/joint_states");
@@ -68,29 +69,38 @@ public:
             throw std::invalid_argument("rate_hz parameter must be positive");
         }
 
-        runner_ = std::make_unique<velta::PolicyRunner>(cfg);
-
         char err[256] = {};
-        if (runner_->warmup(err, sizeof(err)) != VELTA_OK) {
-            throw std::runtime_error(std::string("Warm-up failed: ") + err);
+        if (async_mode_) {
+            async_runner_ = std::make_unique<velta::AsyncPolicyRunner>(cfg);
+            if (async_runner_->warmup(err, sizeof(err)) != VELTA_OK) {
+                throw std::runtime_error(std::string("Warm-up failed: ") + err);
+            }
+        } else {
+            sync_runner_ = std::make_unique<velta::PolicyRunner>(cfg);
+            if (sync_runner_->warmup(err, sizeof(err)) != VELTA_OK) {
+                throw std::runtime_error(std::string("Warm-up failed: ") + err);
+            }
         }
 
-        // Pre-size outbound message, scratch state buffer, and camera flags once at startup.
-        action_msg_.data.assign(runner_->action_dim(), 0.0f);
-        state_scratch_.assign(runner_->state_dim(), 0.0f);
-        has_image_msg_.assign(runner_->num_cameras(), 0);
+        const auto &info = policy_info();
+        action_msg_.data.assign(info.action_dim(), 0.0f);
+        state_scratch_.assign(info.state_dim(), 0.0f);
+        has_image_msg_.assign(info.num_cameras(), 0);
 
         RCLCPP_INFO(
             get_logger(),
-            "Loaded %s (velta %s, %s, params=%.2f MiB, arena=%.2f MiB, cameras=%zu, chunk=%zu, action_dim=%zu)",
+            "Loaded %s (velta %s, %s, async=%s, params=%.2f MiB, arena=%.2f MiB, "
+            "cameras=%zu, obs_steps=%zu, chunk=%zu, action_steps=%zu, action_dim=%zu)",
             cfg.model_path.c_str(), velta_version(), velta_cpu_features(),
-            static_cast<double>(runner_->parameter_bytes()) / (1024.0 * 1024.0),
-            static_cast<double>(runner_->arena_bytes()) / (1024.0 * 1024.0),
-            runner_->num_cameras(), runner_->chunk_size(), runner_->action_dim());
+            async_mode_ ? "true" : "false",
+            static_cast<double>(info.parameter_bytes()) / (1024.0 * 1024.0),
+            static_cast<double>(info.arena_bytes()) / (1024.0 * 1024.0),
+            info.num_cameras(), info.n_obs_steps(), info.chunk_size(),
+            info.n_action_steps(), info.action_dim());
 
         action_pub_ = create_publisher<std_msgs::msg::Float32MultiArray>(action_topic, 10);
 
-        if (runner_->has_state()) {
+        if (info.has_state()) {
             state_sub_ = create_subscription<sensor_msgs::msg::JointState>(
                 state_topic, rclcpp::SensorDataQoS(),
                 [this](const sensor_msgs::msg::JointState::SharedPtr msg) {
@@ -98,7 +108,7 @@ public:
                 });
         }
 
-        const size_t n_cams = runner_->num_cameras();
+        const size_t n_cams = info.num_cameras();
         if (!image_topics.empty() && image_topics.size() != n_cams) {
             throw std::invalid_argument(
                 "image_topics length (" + std::to_string(image_topics.size()) +
@@ -112,10 +122,10 @@ public:
             } else if (n_cams == 1) {
                 topic = image_topic;
             } else {
-                topic = default_camera_topic(runner_->camera(i).name);
+                topic = default_camera_topic(info.camera(i).name);
             }
             RCLCPP_INFO(get_logger(), "Camera %zu (%s) -> %s",
-                        i, runner_->camera(i).name.c_str(), topic.c_str());
+                        i, info.camera(i).name.c_str(), topic.c_str());
             image_subs_.push_back(create_subscription<sensor_msgs::msg::Image>(
                 topic, rclcpp::SensorDataQoS(),
                 [this, i](const sensor_msgs::msg::Image::SharedPtr msg) {
@@ -129,6 +139,10 @@ public:
     }
 
 private:
+    const velta::PolicyRunner &policy_info() const noexcept {
+        return async_mode_ ? async_runner_->runner() : *sync_runner_;
+    }
+
     void on_joint_state(const sensor_msgs::msg::JointState &msg) {
         if (msg.position.size() < state_scratch_.size()) {
             RCLCPP_WARN_THROTTLE(
@@ -140,7 +154,11 @@ private:
         for (size_t i = 0; i < state_scratch_.size(); ++i) {
             state_scratch_[i] = static_cast<float>(msg.position[i]);
         }
-        runner_->set_state(state_scratch_.data(), state_scratch_.size());
+        if (async_mode_) {
+            async_runner_->set_state(state_scratch_.data(), state_scratch_.size());
+        } else {
+            sync_runner_->set_state(state_scratch_.data(), state_scratch_.size());
+        }
         has_state_msg_ = true;
     }
 
@@ -157,28 +175,52 @@ private:
         const size_t row_stride = msg.step ? static_cast<size_t>(msg.step)
                                            : static_cast<size_t>(msg.width) * 3;
         const size_t expected_bytes = row_stride * static_cast<size_t>(msg.height);
-        if (msg.data.size() < expected_bytes ||
-            !runner_->set_image_hwc_u8(cam_idx, msg.data.data(), msg.width, msg.height,
-                                       is_bgr8, row_stride)) {
-            const auto shape = runner_->image_shape(cam_idx);
+        if (msg.data.size() < expected_bytes) {
             RCLCPP_WARN_THROTTLE(
                 get_logger(), *get_clock(), 5000,
-                "Camera %zu image %ux%u does not match model input %zux%zu",
-                cam_idx, msg.width, msg.height, shape.width, shape.height);
+                "Camera %zu image buffer truncated (%zu < %zu bytes)",
+                cam_idx, msg.data.size(), expected_bytes);
+            return;
+        }
+        const bool ok =
+            async_mode_
+                ? async_runner_->set_image_hwc_u8(
+                      cam_idx, msg.data.data(), msg.width, msg.height, is_bgr8, row_stride)
+                : sync_runner_->set_image_hwc_u8(
+                      cam_idx, msg.data.data(), msg.width, msg.height, is_bgr8, row_stride);
+        if (!ok) {
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 5000,
+                "Failed to ingest camera %zu image %ux%u",
+                cam_idx, msg.width, msg.height);
             return;
         }
         has_image_msg_[cam_idx] = 1;
     }
 
     void on_control_tick() {
-        if (runner_->has_state() && !has_state_msg_) return;
+        if (policy_info().has_state() && !has_state_msg_) return;
         for (uint8_t ready : has_image_msg_) {
             if (!ready) return;
         }
+        if (async_mode_) {
+            bool stale = false;
+            velta_status st = VELTA_OK;
+            if (async_runner_->poll_step(action_msg_.data.data(), &stale, &st)) {
+                action_pub_->publish(action_msg_);
+            }
+            if (st != VELTA_OK) {
+                RCLCPP_ERROR_THROTTLE(
+                    get_logger(), *get_clock(), 1000,
+                    "Async velta_run failed (%d)", static_cast<int>(st));
+            }
+            return;
+        }
+
         char err[256] = {};
         bool ran = false;
         const velta_status st =
-            runner_->step(action_msg_.data.data(), &ran, err, sizeof(err));
+            sync_runner_->step(action_msg_.data.data(), &ran, err, sizeof(err));
         if (st != VELTA_OK) {
             RCLCPP_ERROR_THROTTLE(
                 get_logger(), *get_clock(), 1000, "velta_run failed (%d): %s",
@@ -188,7 +230,9 @@ private:
         action_pub_->publish(action_msg_);
     }
 
-    std::unique_ptr<velta::PolicyRunner> runner_;
+    bool async_mode_ = true;
+    std::unique_ptr<velta::PolicyRunner> sync_runner_;
+    std::unique_ptr<velta::AsyncPolicyRunner> async_runner_;
     std::vector<float> state_scratch_;
     std_msgs::msg::Float32MultiArray action_msg_;
     bool has_state_msg_ = false;

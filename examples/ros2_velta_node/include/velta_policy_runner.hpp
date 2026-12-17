@@ -2,14 +2,19 @@
 
 #include "velta.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace velta {
@@ -19,7 +24,7 @@ struct RunnerConfig {
     int32_t device = VELTA_DEVICE_CPU;
     int32_t mode = VELTA_MODE_EXACT;
     int threads = 1;
-    // Number of actions to consume from each predicted chunk (0 = full chunk).
+    // Number of actions to consume from each predicted chunk (0 = use metadata or full chunk).
     size_t n_action_steps = 0;
     uint32_t seed = 0;
 };
@@ -33,13 +38,121 @@ struct ImageShape {
 struct CameraSpec {
     std::string name;
     size_t input_idx = 0;
+    size_t n_obs_steps = 1;
     ImageShape shape{};
 };
 
+namespace detail {
+
+// Extract a positive integer field from a flat/nested JSON string without external deps.
+inline bool parse_json_uint(const char *json, const char *key, size_t *out) noexcept {
+    if (!json || !key || !out) return false;
+    const size_t key_len = std::strlen(key);
+    const char *p = json;
+    while (*p) {
+        if (*p != '"') {
+            ++p;
+            continue;
+        }
+        const char *start = ++p;
+        while (*p && *p != '"') {
+            if (*p == '\\' && p[1]) p += 2;
+            else ++p;
+        }
+        const size_t len = static_cast<size_t>(p - start);
+        if (*p == '"') ++p;
+        if (len != key_len || std::memcmp(start, key, key_len) != 0) continue;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+        if (*p != ':') continue;
+        ++p;
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
+        if (*p < '0' || *p > '9') continue;
+        size_t val = 0;
+        while (*p >= '0' && *p <= '9') {
+            val = val * 10 + static_cast<size_t>(*p - '0');
+            ++p;
+        }
+        if (val > 0) {
+            *out = val;
+            return true;
+        }
+    }
+    return false;
+}
+
+// Convert HWC uint8 RGB/BGR into CHW float32 [0, 1], with zero-alloc bilinear resize if needed.
+inline void convert_hwc_u8_to_chw_f32(const uint8_t *hwc, size_t src_w, size_t src_h,
+                                      size_t src_stride, bool bgr, float *dst,
+                                      size_t dst_w, size_t dst_h) noexcept {
+    const size_t plane = dst_w * dst_h;
+    constexpr float kScale = 1.0f / 255.0f;
+    const size_t c0 = bgr ? 2 : 0;
+    const size_t c2 = bgr ? 0 : 2;
+
+    if (src_w == dst_w && src_h == dst_h) {
+        for (size_t y = 0; y < dst_h; ++y) {
+            const uint8_t *row = hwc + y * src_stride;
+            const size_t dst_row = y * dst_w;
+            for (size_t x = 0; x < dst_w; ++x) {
+                const uint8_t *px = row + 3 * x;
+                const size_t i = dst_row + x;
+                dst[i] = static_cast<float>(px[c0]) * kScale;
+                dst[plane + i] = static_cast<float>(px[1]) * kScale;
+                dst[2 * plane + i] = static_cast<float>(px[c2]) * kScale;
+            }
+        }
+        return;
+    }
+
+    const float scale_y = static_cast<float>(src_h) / static_cast<float>(dst_h);
+    const float scale_x = static_cast<float>(src_w) / static_cast<float>(dst_w);
+    const float max_y = static_cast<float>(src_h - 1);
+    const float max_x = static_cast<float>(src_w - 1);
+
+    for (size_t dy = 0; dy < dst_h; ++dy) {
+        float sy = (static_cast<float>(dy) + 0.5f) * scale_y - 0.5f;
+        sy = std::clamp(sy, 0.0f, max_y);
+        const size_t y0 = static_cast<size_t>(sy);
+        const size_t y1 = std::min(y0 + 1, src_h - 1);
+        const float wy1 = sy - static_cast<float>(y0);
+        const float wy0 = 1.0f - wy1;
+        const uint8_t *row0 = hwc + y0 * src_stride;
+        const uint8_t *row1 = hwc + y1 * src_stride;
+        const size_t dst_row = dy * dst_w;
+
+        for (size_t dx = 0; dx < dst_w; ++dx) {
+            float sx = (static_cast<float>(dx) + 0.5f) * scale_x - 0.5f;
+            sx = std::clamp(sx, 0.0f, max_x);
+            const size_t x0 = static_cast<size_t>(sx);
+            const size_t x1 = std::min(x0 + 1, src_w - 1);
+            const float wx1 = sx - static_cast<float>(x0);
+            const float wx0 = 1.0f - wx1;
+
+            const float w00 = wy0 * wx0 * kScale;
+            const float w01 = wy0 * wx1 * kScale;
+            const float w10 = wy1 * wx0 * kScale;
+            const float w11 = wy1 * wx1 * kScale;
+
+            const uint8_t *p00 = row0 + 3 * x0;
+            const uint8_t *p01 = row0 + 3 * x1;
+            const uint8_t *p10 = row1 + 3 * x0;
+            const uint8_t *p11 = row1 + 3 * x1;
+
+            const size_t i = dst_row + dx;
+            dst[i] = w00 * p00[c0] + w01 * p01[c0] + w10 * p10[c0] + w11 * p11[c0];
+            dst[plane + i] = w00 * p00[1] + w01 * p01[1] + w10 * p10[1] + w11 * p11[1];
+            dst[2 * plane + i] = w00 * p00[c2] + w01 * p01[c2] + w10 * p10[c2] + w11 * p11[c2];
+        }
+    }
+}
+
+}  // namespace detail
+
 // Zero-allocation real-time C++17 wrapper around a compiled .velta policy.
-// Supports state-only, single-camera, and multi-camera policies. All input,
-// output, and PRNG buffers are allocated once in the constructor; set_state(),
-// set_image_hwc_u8(), step(), and reset() perform no heap allocations.
+// Supports state-only, single-camera, multi-camera, n_obs_steps > 1 (Diffusion),
+// dynamic tokens inputs, and automatic metadata n_action_steps parsing.
+// All buffers are allocated once in the constructor; set_state(), set_image_hwc_u8(),
+// set_tokens(), step(), and reset() perform zero heap allocations.
 class PolicyRunner {
 public:
     explicit PolicyRunner(const RunnerConfig &cfg)
@@ -86,14 +199,17 @@ public:
                 add_camera(name, i, info);
             } else if (name == "noise") {
                 noise_idx_ = i;
+            } else if (name == "tokens") {
+                tokens_idx_ = i;
             }
         }
 
-        // Fall back to positional 2D/4D float32 inputs for unnamed compiled models.
+        // Fall back to positional inputs for unnamed compiled models.
         if (state_idx_ == kNone) {
             for (size_t i = 0; i < n_in; ++i) {
-                if (is_camera_input(i) || i == noise_idx_) continue;
-                if (in_infos_[i].dtype == VELTA_DTYPE_F32 && in_infos_[i].ndim == 2) {
+                if (is_camera_input(i) || i == noise_idx_ || i == tokens_idx_) continue;
+                if (in_infos_[i].dtype == VELTA_DTYPE_F32 &&
+                    (in_infos_[i].ndim == 2 || in_infos_[i].ndim == 3)) {
                     state_idx_ = i;
                     break;
                 }
@@ -101,8 +217,9 @@ public:
         }
         if (cameras_.empty()) {
             for (size_t i = 0; i < n_in; ++i) {
-                if (i == state_idx_ || i == noise_idx_) continue;
-                if (in_infos_[i].dtype == VELTA_DTYPE_F32 && in_infos_[i].ndim == 4) {
+                if (i == state_idx_ || i == noise_idx_ || i == tokens_idx_) continue;
+                if (in_infos_[i].dtype == VELTA_DTYPE_F32 &&
+                    (in_infos_[i].ndim == 4 || in_infos_[i].ndim == 5)) {
                     add_camera("camera_" + std::to_string(cameras_.size()), i, in_infos_[i]);
                 }
             }
@@ -113,10 +230,35 @@ public:
             if (t.dtype != VELTA_DTYPE_F32) {
                 throw std::runtime_error("State input must be float32");
             }
-            state_dim_ = t.nbytes / sizeof(float);
+            if (t.ndim == 3 && t.shape[0] == 1) {
+                state_obs_steps_ = t.shape[1];
+                state_dim_ = t.shape[2];
+                n_obs_steps_ = std::max(n_obs_steps_, state_obs_steps_);
+            } else if (t.ndim == 2 && t.shape[0] == 1) {
+                state_obs_steps_ = 1;
+                state_dim_ = t.shape[1];
+            } else {
+                state_obs_steps_ = 1;
+                state_dim_ = t.nbytes / sizeof(float);
+            }
+            state_latest_.assign(state_dim_, 0.0f);
         }
         if (noise_idx_ != kNone && in_infos_[noise_idx_].dtype != VELTA_DTYPE_F32) {
             throw std::runtime_error("Noise input must be float32");
+        }
+        if (tokens_idx_ != kNone) {
+            const auto &t = in_infos_[tokens_idx_];
+            if (t.dtype != VELTA_DTYPE_I32) {
+                throw std::runtime_error("Tokens input must be int32");
+            }
+            tokens_len_ = t.nbytes / sizeof(int32_t);
+        }
+
+        cam_latest_.resize(cameras_.size());
+        for (size_t i = 0; i < cameras_.size(); ++i) {
+            const auto &s = cameras_[i].shape;
+            cam_latest_[i].assign(s.channels * s.height * s.width, 0.0f);
+            n_obs_steps_ = std::max(n_obs_steps_, cameras_[i].n_obs_steps);
         }
 
         out_storage_.resize(n_out);
@@ -151,20 +293,31 @@ public:
             throw std::runtime_error("Action output has zero size");
         }
 
-        n_action_steps_ = (cfg.n_action_steps == 0 || cfg.n_action_steps > chunk_size_)
-                              ? chunk_size_
-                              : cfg.n_action_steps;
+        // Resolve n_action_steps: explicit override -> metadata JSON -> full chunk.
+        size_t meta_steps = 0;
+        if (cfg.n_action_steps > 0) {
+            n_action_steps_ = std::min(cfg.n_action_steps, chunk_size_);
+        } else if (detail::parse_json_uint(velta_program_metadata_json(program_.get()),
+                                           "n_action_steps", &meta_steps)) {
+            n_action_steps_ = std::min(meta_steps, chunk_size_);
+        } else {
+            n_action_steps_ = chunk_size_;
+        }
+        queue_pos_ = n_action_steps_;
     }
 
     bool has_state() const noexcept { return state_idx_ != kNone; }
     bool has_image() const noexcept { return !cameras_.empty(); }
     bool has_noise() const noexcept { return noise_idx_ != kNone; }
+    bool has_tokens() const noexcept { return tokens_idx_ != kNone; }
     size_t state_dim() const noexcept { return state_dim_; }
+    size_t tokens_len() const noexcept { return tokens_len_; }
     size_t num_cameras() const noexcept { return cameras_.size(); }
     const CameraSpec &camera(size_t cam_idx) const { return cameras_.at(cam_idx); }
     ImageShape image_shape(size_t cam_idx = 0) const noexcept {
         return cam_idx < cameras_.size() ? cameras_[cam_idx].shape : ImageShape{};
     }
+    size_t n_obs_steps() const noexcept { return n_obs_steps_; }
     size_t chunk_size() const noexcept { return chunk_size_; }
     size_t action_dim() const noexcept { return action_dim_; }
     size_t n_action_steps() const noexcept { return n_action_steps_; }
@@ -173,51 +326,88 @@ public:
         return velta_program_parameter_bytes(program_.get());
     }
 
-    // Clear the action queue on episode reset without touching allocated buffers.
-    void reset() noexcept { queue_pos_ = n_action_steps_; }
+    // Clear the action queue and observation history on episode boundary.
+    void reset() noexcept {
+        queue_pos_ = n_action_steps_;
+        history_initialized_ = false;
+    }
 
-    // Copy a state vector (length == state_dim()) into the pre-allocated input buffer.
+    // Stage the latest single-step state vector (length == state_dim()).
     bool set_state(const float *data, size_t count) noexcept {
         if (state_idx_ == kNone || !data || count != state_dim_) return false;
-        std::memcpy(in_storage_[state_idx_].data(), data, count * sizeof(float));
+        std::memcpy(state_latest_.data(), data, count * sizeof(float));
+        if (state_obs_steps_ == 1) {
+            std::memcpy(in_storage_[state_idx_].data(), data, count * sizeof(float));
+        }
         return true;
     }
 
-    // Convert HWC uint8 RGB/BGR image into camera cam_idx's pre-allocated (1, 3, H, W)
-    // float32 [0, 1] buffer. row_stride is bytes per row (0 defaults to width * 3).
+    // Stage the latest HWC uint8 RGB/BGR frame for camera cam_idx.
+    // Automatically performs allocation-free bilinear resize if dimensions differ.
     bool set_image_hwc_u8(size_t cam_idx, const uint8_t *hwc, size_t width, size_t height,
                           bool bgr = false, size_t row_stride = 0) noexcept {
-        if (cam_idx >= cameras_.size() || !hwc) return false;
+        if (cam_idx >= cameras_.size() || !hwc || width == 0 || height == 0) return false;
         const CameraSpec &cam = cameras_[cam_idx];
-        if (cam.shape.channels != 3 || width != cam.shape.width ||
-            height != cam.shape.height) {
-            return false;
-        }
+        if (cam.shape.channels != 3) return false;
         const size_t stride = row_stride ? row_stride : width * 3;
         if (stride < width * 3) return false;
-        float *dst = reinterpret_cast<float *>(in_storage_[cam.input_idx].data());
-        const size_t plane = width * height;
-        constexpr float kScale = 1.0f / 255.0f;
-        const size_t c0 = bgr ? 2 : 0;
-        const size_t c2 = bgr ? 0 : 2;
-        for (size_t y = 0; y < height; ++y) {
-            const uint8_t *row = hwc + y * stride;
-            const size_t dst_row = y * width;
-            for (size_t x = 0; x < width; ++x) {
-                const uint8_t *px = row + 3 * x;
-                const size_t i = dst_row + x;
-                dst[i] = static_cast<float>(px[c0]) * kScale;
-                dst[plane + i] = static_cast<float>(px[1]) * kScale;
-                dst[2 * plane + i] = static_cast<float>(px[c2]) * kScale;
-            }
-        }
+        float *dst = (cam.n_obs_steps == 1)
+                         ? reinterpret_cast<float *>(in_storage_[cam.input_idx].data())
+                         : cam_latest_[cam_idx].data();
+        detail::convert_hwc_u8_to_chw_f32(
+            hwc, width, height, stride, bgr, dst, cam.shape.width, cam.shape.height);
         return true;
     }
 
-    // Single-camera convenience overload (targets camera 0).
     bool set_image_hwc_u8(const uint8_t *hwc, size_t width, size_t height,
                           bool bgr = false, size_t row_stride = 0) noexcept {
         return set_image_hwc_u8(0, hwc, width, height, bgr, row_stride);
+    }
+
+    // Copy int32 token IDs into the 'tokens' input (zero-padding any trailing slots).
+    bool set_tokens(const int32_t *ids, size_t count) noexcept {
+        if (tokens_idx_ == kNone || !ids || count > tokens_len_) return false;
+        auto *dst = reinterpret_cast<int32_t *>(in_storage_[tokens_idx_].data());
+        std::memcpy(dst, ids, count * sizeof(int32_t));
+        if (count < tokens_len_) {
+            std::memset(dst + count, 0, (tokens_len_ - count) * sizeof(int32_t));
+        }
+        return true;
+    }
+
+    // Advance the sliding observation history window for n_obs_steps > 1 policies.
+    void commit_observation() noexcept {
+        if (n_obs_steps_ <= 1) return;
+        if (state_idx_ != kNone && state_obs_steps_ > 1) {
+            auto *dst = reinterpret_cast<float *>(in_storage_[state_idx_].data());
+            const size_t bytes = state_dim_ * sizeof(float);
+            if (!history_initialized_) {
+                for (size_t t = 0; t < state_obs_steps_; ++t) {
+                    std::memcpy(dst + t * state_dim_, state_latest_.data(), bytes);
+                }
+            } else {
+                std::memmove(dst, dst + state_dim_, (state_obs_steps_ - 1) * bytes);
+                std::memcpy(dst + (state_obs_steps_ - 1) * state_dim_,
+                            state_latest_.data(), bytes);
+            }
+        }
+        for (size_t c = 0; c < cameras_.size(); ++c) {
+            const CameraSpec &cam = cameras_[c];
+            if (cam.n_obs_steps <= 1) continue;
+            auto *dst = reinterpret_cast<float *>(in_storage_[cam.input_idx].data());
+            const size_t elems = cam.shape.channels * cam.shape.height * cam.shape.width;
+            const size_t bytes = elems * sizeof(float);
+            if (!history_initialized_) {
+                for (size_t t = 0; t < cam.n_obs_steps; ++t) {
+                    std::memcpy(dst + t * elems, cam_latest_[c].data(), bytes);
+                }
+            } else {
+                std::memmove(dst, dst + elems, (cam.n_obs_steps - 1) * bytes);
+                std::memcpy(dst + (cam.n_obs_steps - 1) * elems,
+                            cam_latest_[c].data(), bytes);
+            }
+        }
+        history_initialized_ = true;
     }
 
     // Run one forward pass to fault pages and warm caches before starting the control timer.
@@ -226,19 +416,32 @@ public:
         velta_status st =
             velta_run(ctx_.get(), in_ptrs_.data(), out_ptrs_.data(), err, err_cap);
         queue_pos_ = n_action_steps_;
+        history_initialized_ = false;
+        return st;
+    }
+
+    // Execute one raw inference pass and return a pointer to the (chunk_size x action_dim) chunk.
+    velta_status predict_chunk(const float **chunk_out, char *err = nullptr,
+                               size_t err_cap = 0) noexcept {
+        if (noise_idx_ != kNone) fill_noise();
+        velta_status st =
+            velta_run(ctx_.get(), in_ptrs_.data(), out_ptrs_.data(), err, err_cap);
+        if (st == VELTA_OK && chunk_out) {
+            *chunk_out = reinterpret_cast<const float *>(out_storage_[action_out_idx_].data());
+        }
         return st;
     }
 
     // Produce one action vector (length == action_dim()) into action_out.
-    // Runs velta_run only when the action chunk queue is empty.
+    // Advances observation history on every tick and runs velta_run when the queue is empty.
     velta_status step(float *action_out, bool *ran_inference = nullptr,
                       char *err = nullptr, size_t err_cap = 0) noexcept {
         if (!action_out) return VELTA_ERR_INVALID_ARG;
+        commit_observation();
         bool ran = false;
         if (queue_pos_ >= n_action_steps_) {
-            if (noise_idx_ != kNone) fill_noise();
-            velta_status st =
-                velta_run(ctx_.get(), in_ptrs_.data(), out_ptrs_.data(), err, err_cap);
+            const float *chunk = nullptr;
+            velta_status st = predict_chunk(&chunk, err, err_cap);
             if (st != VELTA_OK) return st;
             queue_pos_ = 0;
             ran = true;
@@ -263,17 +466,24 @@ private:
     }
 
     void add_camera(const std::string &name, size_t idx, const velta_tensor_info &t) {
-        if (t.dtype != VELTA_DTYPE_F32 || t.ndim != 4 || t.shape[0] != 1) {
+        if (t.dtype != VELTA_DTYPE_F32 || t.shape[0] != 1) {
             throw std::runtime_error(
-                "Image input '" + name + "' must be float32 (1, C, H, W)");
+                "Image input '" + name + "' must be float32 with batch size 1");
         }
-        cameras_.push_back(CameraSpec{name, idx, ImageShape{t.shape[1], t.shape[2], t.shape[3]}});
+        if (t.ndim == 4) {
+            cameras_.push_back(
+                CameraSpec{name, idx, 1, ImageShape{t.shape[1], t.shape[2], t.shape[3]}});
+        } else if (t.ndim == 5) {
+            cameras_.push_back(CameraSpec{
+                name, idx, t.shape[1], ImageShape{t.shape[2], t.shape[3], t.shape[4]}});
+        } else {
+            throw std::runtime_error(
+                "Image input '" + name + "' must be 4D (1,C,H,W) or 5D (1,S,C,H,W)");
+        }
     }
 
     // Deterministic, allocation-free Box-Muller standard normal fill.
-    void fill_noise() noexcept {
-        float *dst = reinterpret_cast<float *>(in_storage_[noise_idx_].data());
-        const size_t n = in_infos_[noise_idx_].nbytes / sizeof(float);
+    void fill_noise_into(float *dst, size_t n) noexcept {
         constexpr float kTwoPi = 6.28318530717958647692f;
         constexpr float kInv = 1.0f / 4294967296.0f;
         size_t i = 0;
@@ -287,6 +497,12 @@ private:
         }
     }
 
+    void fill_noise() noexcept {
+        fill_noise_into(
+            reinterpret_cast<float *>(in_storage_[noise_idx_].data()),
+            in_infos_[noise_idx_].nbytes / sizeof(float));
+    }
+
     std::unique_ptr<velta_program, decltype(&velta_free)> program_;
     std::unique_ptr<velta_ctx, decltype(&velta_ctx_free)> ctx_;
     std::vector<std::vector<uint8_t>> in_storage_;
@@ -296,16 +512,229 @@ private:
     std::vector<void *> out_ptrs_;
 
     size_t state_idx_ = kNone;
+    size_t state_obs_steps_ = 1;
+    std::vector<float> state_latest_;
     std::vector<CameraSpec> cameras_;
+    std::vector<std::vector<float>> cam_latest_;
     size_t noise_idx_ = kNone;
+    size_t tokens_idx_ = kNone;
+    size_t tokens_len_ = 0;
     size_t action_out_idx_ = 0;
 
     size_t state_dim_ = 0;
+    size_t n_obs_steps_ = 1;
     size_t chunk_size_ = 1;
     size_t action_dim_ = 0;
     size_t n_action_steps_ = 1;
     size_t queue_pos_ = 1;
+    bool history_initialized_ = false;
     std::mt19937 rng_;
+
+    friend class AsyncPolicyRunner;
+};
+
+// Non-blocking real-time policy runner with a dedicated background inference thread
+// and double-buffered observation/action handoff. Sensor callbacks and the high-rate
+// control timer never block on velta_run().
+class AsyncPolicyRunner {
+public:
+    explicit AsyncPolicyRunner(const RunnerConfig &cfg)
+        : runner_(cfg),
+          active_chunk_(runner_.chunk_size() * runner_.action_dim(), 0.0f),
+          pending_chunk_(runner_.chunk_size() * runner_.action_dim(), 0.0f),
+          last_action_(runner_.action_dim(), 0.0f) {
+        staged_in_.resize(runner_.in_storage_.size());
+        for (size_t i = 0; i < staged_in_.size(); ++i) {
+            staged_in_[i].assign(runner_.in_storage_[i].size(), 0);
+        }
+        worker_ = std::thread([this]() { worker_loop(); });
+    }
+
+    ~AsyncPolicyRunner() {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            stop_ = true;
+        }
+        cv_.notify_one();
+        if (worker_.joinable()) worker_.join();
+    }
+
+    AsyncPolicyRunner(const AsyncPolicyRunner &) = delete;
+    AsyncPolicyRunner &operator=(const AsyncPolicyRunner &) = delete;
+
+    const PolicyRunner &runner() const noexcept { return runner_; }
+
+    velta_status warmup(char *err = nullptr, size_t err_cap = 0) {
+        std::lock_guard<std::mutex> lock(obs_mu_);
+        return runner_.warmup(err, err_cap);
+    }
+
+    void reset() {
+        {
+            std::lock_guard<std::mutex> obs_lock(obs_mu_);
+            runner_.reset();
+        }
+        std::lock_guard<std::mutex> lock(mu_);
+        has_active_chunk_ = false;
+        has_pending_chunk_ = false;
+        queue_pos_ = 0;
+        ++epoch_;
+    }
+
+    bool set_state(const float *data, size_t count) {
+        std::lock_guard<std::mutex> lock(obs_mu_);
+        return runner_.set_state(data, count);
+    }
+
+    bool set_image_hwc_u8(size_t cam_idx, const uint8_t *hwc, size_t width, size_t height,
+                          bool bgr = false, size_t row_stride = 0) {
+        std::lock_guard<std::mutex> lock(obs_mu_);
+        return runner_.set_image_hwc_u8(cam_idx, hwc, width, height, bgr, row_stride);
+    }
+
+    bool set_tokens(const int32_t *ids, size_t count) {
+        std::lock_guard<std::mutex> lock(obs_mu_);
+        return runner_.set_tokens(ids, count);
+    }
+
+    // Non-blocking control tick. Returns true if an action was written to action_out
+    // (false only before the very first inference chunk completes).
+    // Triggers background inference whenever a new chunk is needed and the worker is idle.
+    bool poll_step(float *action_out, bool *stale_out = nullptr,
+                   velta_status *last_err_out = nullptr) {
+        if (!action_out) return false;
+        const size_t adim = runner_.action_dim();
+        const size_t nsteps = runner_.n_action_steps();
+
+        {
+            std::lock_guard<std::mutex> obs_lock(obs_mu_);
+            runner_.commit_observation();
+        }
+
+        bool need_trigger = false;
+        bool produced = false;
+        bool stale = false;
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (last_err_out) *last_err_out = last_status_;
+
+            if (has_pending_chunk_ && (!has_active_chunk_ || queue_pos_ >= nsteps)) {
+                active_chunk_.swap(pending_chunk_);
+                has_active_chunk_ = true;
+                has_pending_chunk_ = false;
+                queue_pos_ = 0;
+            }
+
+            if (has_active_chunk_) {
+                if (queue_pos_ < nsteps) {
+                    const float *src = active_chunk_.data() + queue_pos_ * adim;
+                    std::memcpy(action_out, src, adim * sizeof(float));
+                    std::memcpy(last_action_.data(), src, adim * sizeof(float));
+                    ++queue_pos_;
+                    produced = true;
+                } else {
+                    std::memcpy(action_out, last_action_.data(), adim * sizeof(float));
+                    produced = true;
+                    stale = true;
+                }
+            }
+
+            // Prefetch next chunk once half the active chunk is consumed (or immediately if none).
+            const size_t prefetch_at = nsteps > 1 ? (nsteps / 2) : 0;
+            if (!busy_ && !has_pending_chunk_ &&
+                (!has_active_chunk_ || queue_pos_ >= prefetch_at)) {
+                need_trigger = true;
+            }
+        }
+
+        if (need_trigger) {
+            {
+                std::lock_guard<std::mutex> obs_lock(obs_mu_);
+                std::lock_guard<std::mutex> lock(mu_);
+                if (!busy_ && !has_pending_chunk_) {
+                    for (size_t i = 0; i < staged_in_.size(); ++i) {
+                        std::memcpy(staged_in_[i].data(),
+                                    runner_.in_storage_[i].data(),
+                                    staged_in_[i].size());
+                    }
+                    req_epoch_ = epoch_;
+                    busy_ = true;
+                    has_request_ = true;
+                }
+            }
+            cv_.notify_one();
+        }
+
+        if (stale_out) *stale_out = stale;
+        return produced;
+    }
+
+private:
+    void worker_loop() {
+        std::vector<const void *> worker_ptrs(runner_.in_storage_.size());
+        std::vector<std::vector<uint8_t>> local_in(runner_.in_storage_.size());
+        for (size_t i = 0; i < local_in.size(); ++i) {
+            local_in[i].assign(runner_.in_storage_[i].size(), 0);
+            worker_ptrs[i] = local_in[i].data();
+        }
+        const size_t chunk_floats = runner_.chunk_size() * runner_.action_dim();
+
+        for (;;) {
+            uint64_t my_epoch = 0;
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_.wait(lock, [this]() { return stop_ || has_request_; });
+                if (stop_) return;
+                for (size_t i = 0; i < local_in.size(); ++i) {
+                    std::memcpy(local_in[i].data(), staged_in_[i].data(), local_in[i].size());
+                }
+                my_epoch = req_epoch_;
+                has_request_ = false;
+            }
+
+            if (runner_.noise_idx_ != PolicyRunner::kNone) {
+                runner_.fill_noise_into(
+                    reinterpret_cast<float *>(local_in[runner_.noise_idx_].data()),
+                    local_in[runner_.noise_idx_].size() / sizeof(float));
+            }
+
+            char err[256] = {};
+            const velta_status st = velta_run(
+                runner_.ctx_.get(), worker_ptrs.data(),
+                runner_.out_ptrs_.data(), err, sizeof(err));
+
+            std::lock_guard<std::mutex> lock(mu_);
+            last_status_ = st;
+            if (st == VELTA_OK && my_epoch == epoch_) {
+                const float *src = reinterpret_cast<const float *>(
+                    runner_.out_storage_[runner_.action_out_idx_].data());
+                std::memcpy(pending_chunk_.data(), src, chunk_floats * sizeof(float));
+                has_pending_chunk_ = true;
+            }
+            busy_ = false;
+        }
+    }
+
+    PolicyRunner runner_;
+    std::mutex obs_mu_;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::thread worker_;
+
+    std::vector<std::vector<uint8_t>> staged_in_;
+    std::vector<float> active_chunk_;
+    std::vector<float> pending_chunk_;
+    std::vector<float> last_action_;
+
+    size_t queue_pos_ = 0;
+    uint64_t epoch_ = 0;
+    uint64_t req_epoch_ = 0;
+    velta_status last_status_ = VELTA_OK;
+    bool has_active_chunk_ = false;
+    bool has_pending_chunk_ = false;
+    bool has_request_ = false;
+    bool busy_ = false;
+    bool stop_ = false;
 };
 
 }  // namespace velta
