@@ -247,7 +247,7 @@ from velta.lerobot import VeltaPolicy
 
 policy = VeltaPolicy(
     "act.velta"
-)  # accepts device=, mode=, threads=, backend=, n_action_steps=
+)  # accepts device=, mode=, threads=, backend=, n_action_steps=, seed=
 policy.reset()
 action = policy.select_action(
     {
@@ -257,15 +257,15 @@ action = policy.select_action(
 )
 ```
 
-`select_action` accepts a dict of named observations (ignoring extra keys like `"task"`) or a positional sequence, returns one `(1, A)` action per call, and re-runs inference every `n_action_steps` ticks (from metadata, defaulting to the full chunk). `predict_action_chunk(obs)` returns `(1, chunk_size, A)` without touching the queue. Time the drop-in loop with `python -m examples.lerobot_dropin act.velta --steps 20`.
+`select_action` accepts a dict of named observations (ignoring extra keys like `"task"`) or a positional sequence, returns one `(1, A)` action per call, and re-runs inference every `n_action_steps` ticks (from metadata, defaulting to the full chunk). For policies with `n_obs_steps > 1` (such as Diffusion Policy), `select_action` buffers single-step observations `(1, ...)` across ticks—replicating the initial frame after `reset()`—while still accepting pre-stacked `(1, n_obs_steps, ...)` inputs. When a file expects a `noise` input and the caller omits it, `VeltaPolicy` samples standard normal `float32` noise automatically (seeded via `seed=`). `predict_action_chunk(obs)` returns `(1, chunk_size, A)` without mutating action or observation queues. Time the drop-in loop with `python -m examples.lerobot_dropin act.velta --steps 20`.
 
 #### Policy input layouts
 
 All exported policies map RGB frames in `[0, 1]` and physical robot state to physical action chunks (normalization/unnormalization included):
 
 - **ACT (single or multi-camera):** one `(1, 3, H, W)` image per camera in checkpoint order (resolutions may differ; all cameras share one backbone), state `(1, D)`, and optional `observation.environment_state` `(1, E)`.
-- **Diffusion Policy:** unrolls the checkpoint's DDPM or DDIM sampler (`epsilon` or `sample` prediction; all steps share one U-Net). For `S` observation steps: one `(1, S, 3, H, W)` image per camera, state `(1, S, D)`, optional env state `(1, S, E)`, and noise—`(1, R, horizon, A)` for DDPM or `(1, horizon, A)` for DDIM (`--fixed-noise SEED` freezes noise). Center crops are supported; `resize_shape` is not.
-- **SmolVLA (LIBERO layout):** two `(1, 3, 256, 256)` images in checkpoint order, state `(1, 8)`, noise `(1, 50, 32)` (omitted with `--fixed-noise SEED`), plus either `--task TEXT` (frozen) or `--tokens L` (final `(1, L)` int32 unpadded token IDs including trailing newline).
+- **Diffusion Policy:** unrolls the checkpoint's DDPM or DDIM sampler (`epsilon` or `sample` prediction; all steps share one U-Net). For `S` observation steps: one `(1, S, 3, H, W)` image per camera, state `(1, S, D)`, optional env state `(1, S, E)`, and noise—`(1, R, horizon, A)` for DDPM or `(1, horizon, A)` for DDIM (`--fixed-noise SEED` freezes noise). Both `resize_shape` and center crops are supported.
+- **SmolVLA:** one `(1, 3, H, W)` image per active camera (arbitrary counts and resolutions, with `resize_imgs_with_padding` and `empty_cameras` handled automatically), state `(1, D)`, noise `(1, chunk_size, max_action_dim)` (omitted with `--fixed-noise SEED`), plus either `--task TEXT` (frozen) or `--tokens L` (final `(1, L)` int32 unpadded token IDs including trailing newline). Supports varying VLM depths, expert width multipliers, and attention modes (`cross_attn` and `self_attn`).
 - **PI0 and PI0.5:** one `(1, 3, H, W)` image per active camera (all cameras share one SigLIP; non-matching resolutions are resized/padded via Linear maps inside the file), state `(1, D)` (PI0), noise `(1, chunk_size, max_action_dim)` (unless `--fixed-noise SEED`), and `--task TEXT` (PI0 only, drops the token table) or `--tokens L` (required for PI0.5, right-padded int32 IDs with pad ID `0`, `L < 256`). All Euler steps share one action expert. Relative actions, real-time chunking, and PI0.5 memory are unsupported. Calculated from shapes, a full 3-camera 224×224 PI0 stores 10.4 GB (float32), 2.6 GB (`bf16-int8`), or 1.4 GB (`bf16-int4`) with a frozen task; `--tokens` adds 0.53 GB for the 257,152-row vocabulary in BF16 modes.
 
 #### Calibration and verification archives

@@ -189,6 +189,118 @@ class TestVeltaPolicy(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "native"):
             VeltaPolicy(self.path, backend="numpy", device="cuda")
 
+    def test_observation_history_queuing(self):
+        # (1, 2, 2) state history -> (1, 2, 2) chunk where step 0 is obs[0] and step 1 is obs[1].
+        state_hist = np.zeros((1, 2, 2), "f4")
+        program = build("float32", (state_hist,), [("relu", (0,))])
+        meta = {
+            "schema": SCHEMA,
+            "chunk_size": 2,
+            "n_action_steps": 2,
+            "n_obs_steps": 2,
+            "input_roles": {"observation.state": "state"},
+        }
+        program.with_metadata(
+            meta, input_names=("observation.state",), output_names=("action",)
+        ).save(self.path)
+
+        policy = VeltaPolicy(self.path)
+        self.assertEqual(policy.n_obs_steps, 2)
+        s0 = np.array([[1.0, 2.0]], "f4")
+        s1 = np.array([[3.0, 4.0]], "f4")
+        s2 = np.array([[5.0, 6.0]], "f4")
+        # Tick 1: initial frame replicates -> history [s0, s0]; returns step 0 (s0).
+        np.testing.assert_array_equal(
+            policy.select_action({"observation.state": s0}), s0
+        )
+        # predict_action_chunk previews [s0, s2] without mutating queues.
+        preview = policy.predict_action_chunk({"observation.state": s2})
+        np.testing.assert_array_equal(preview, np.stack([s0, s2], axis=1))
+        # Tick 2: pops queued step 1 (s0), while recording s1 into obs history -> [s0, s1].
+        np.testing.assert_array_equal(
+            policy.select_action({"observation.state": s1}), s0
+        )
+        # Tick 3: action queue empty; pushes s2 -> history [s1, s2], returns step 0 (s1).
+        np.testing.assert_array_equal(
+            policy.select_action({"observation.state": s2}), s1
+        )
+        # Tick 4: returns step 1 (s2).
+        np.testing.assert_array_equal(
+            policy.select_action({"observation.state": s2}), s2
+        )
+        # reset() clears both action and observation queues.
+        policy.reset()
+        np.testing.assert_array_equal(
+            policy.select_action({"observation.state": s2}), s2
+        )
+        np.testing.assert_array_equal(
+            policy.select_action({"observation.state": s0}), s2
+        )
+        # Pre-stacked (1, 2, 2) input still passes straight through.
+        policy.reset()
+        stacked = np.stack([s0, s2], axis=1)
+        np.testing.assert_array_equal(
+            policy.select_action({"observation.state": stacked}), s0
+        )
+        np.testing.assert_array_equal(
+            policy.select_action({"observation.state": stacked}), s2
+        )
+        # Positional single-step call also buffers history.
+        policy.reset()
+        np.testing.assert_array_equal(policy.select_action(s1), s1)
+
+    def test_automatic_noise_sampling(self):
+        state = np.zeros((1, 2, 2), "f4")
+        noise = np.zeros((1, 2, 2), "f4")
+        program = build("float32", (state, noise), [("add", (0, 1))])
+        meta = {
+            "schema": SCHEMA,
+            "chunk_size": 2,
+            "n_action_steps": 2,
+            "n_obs_steps": 2,
+            "input_roles": {"observation.state": "state", "noise": "noise"},
+        }
+        program.with_metadata(
+            meta,
+            input_names=("observation.state", "noise"),
+            output_names=("action",),
+        ).save(self.path)
+
+        expected_rng = np.random.default_rng(123)
+        expected_noise_0 = expected_rng.standard_normal((1, 2, 2), dtype=np.float32)
+        expected_noise_1 = expected_rng.standard_normal((1, 2, 2), dtype=np.float32)
+
+        policy = VeltaPolicy(self.path, seed=123)
+        s0 = np.array([[10.0, 20.0]], "f4")
+        s1 = np.array([[30.0, 40.0]], "f4")
+        s2 = np.array([[50.0, 60.0]], "f4")
+        # Dict without "noise", single-step state (exact Diffusion Policy loop!).
+        np.testing.assert_allclose(
+            policy.select_action({"observation.state": s0}), s0 + expected_noise_0[:, 0]
+        )
+        # Tick 2 pops queued action; must NOT consume RNG on non-inference tick.
+        np.testing.assert_allclose(
+            policy.select_action({"observation.state": s1}), s0 + expected_noise_0[:, 1]
+        )
+        # Tick 3 runs inference with history [s1, s2] and expected_noise_1.
+        np.testing.assert_allclose(
+            policy.select_action({"observation.state": s2}), s1 + expected_noise_1[:, 0]
+        )
+        # Explicit noise overrides auto-sampling; preview shifts [s1, s2] -> [s2, s0].
+        explicit = np.ones((1, 2, 2), "f4")
+        chunk = policy.predict_action_chunk(
+            {"observation.state": s0, "noise": explicit}
+        )
+        np.testing.assert_allclose(chunk, np.stack([s2, s0], axis=1) + explicit)
+        # Positional call omitting trailing noise also samples automatically.
+        policy_pos = VeltaPolicy(self.path, seed=123)
+        np.testing.assert_allclose(
+            policy_pos.select_action((s0,)), s0 + expected_noise_0[:, 0]
+        )
+        # Omitting non-noise input still raises KeyError.
+        with self.assertRaisesRegex(KeyError, "observation.state"):
+            policy.select_action({})
+
 
 class TestMetadata(unittest.TestCase):
     def test_contract(self):

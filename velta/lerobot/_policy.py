@@ -10,7 +10,9 @@ import numpy as np
 
 import velta
 
-from ._adapters import SCHEMA
+from ._adapters import NOISE, SCHEMA
+
+_HISTORY_ROLES = ("image", "state", "env_state")
 
 
 class VeltaPolicy:
@@ -23,8 +25,16 @@ class VeltaPolicy:
 
     Observations are a dict keyed by the file's input names (extra keys such as
     "task" are ignored) or a sequence of arrays in input order. Arrays carry the
-    batch axis, exactly as at export time, including history, noise and token
-    IDs when the file takes them. Anything NumPy can convert is accepted.
+    batch axis, as at export time. Anything NumPy can convert is accepted.
+
+    For policies exported with ``n_obs_steps > 1`` (such as Diffusion Policy),
+    ``select_action()`` accepts either single-step frames ``(1, ...)`` — which
+    are buffered across ticks, replicating the first frame after ``reset()`` —
+    or pre-stacked history arrays ``(1, n_obs_steps, ...)``.
+
+    If the file expects a ``"noise"`` input and the caller omits it, Gaussian
+    noise is sampled automatically using ``seed`` (an int seed or a
+    ``numpy.random.Generator``).
 
     The file's metadata sets ``n_action_steps``: how many actions of each
     predicted chunk are used before the next observation refills the queue
@@ -42,6 +52,7 @@ class VeltaPolicy:
         threads: int | None = None,
         backend: velta.Backend | None = None,
         n_action_steps: int | None = None,
+        seed: int | np.random.Generator | None = None,
     ):
         if isinstance(source, velta.Program):
             if (backend, device, mode, threads) != (None, None, None, None):
@@ -60,9 +71,8 @@ class VeltaPolicy:
         self.chunk_size = shape[1] if len(shape) == 3 else 1
         meta = program.metadata
         self.metadata = meta if isinstance(meta, dict) else {}
-        stored = None
-        if self.metadata.get("schema") == SCHEMA:
-            stored = self.metadata.get("n_action_steps")
+        is_lerobot = self.metadata.get("schema") == SCHEMA
+        stored = self.metadata.get("n_action_steps") if is_lerobot else None
         steps = n_action_steps if n_action_steps is not None else stored
         if steps is None:
             steps = self.chunk_size
@@ -71,6 +81,38 @@ class VeltaPolicy:
                 f"Expected n_action_steps in 1..{self.chunk_size}, got {steps!r}"
             )
         self.n_action_steps = steps
+
+        obs_steps = self.metadata.get("n_obs_steps") if is_lerobot else None
+        if obs_steps is None:
+            obs_steps = 1
+        if type(obs_steps) is not int or obs_steps < 1:
+            raise ValueError(f"Expected positive int n_obs_steps, got {obs_steps!r}")
+        self.n_obs_steps = obs_steps
+
+        names = program.input_names
+        roles = self.metadata.get("input_roles") if is_lerobot else None
+        if not isinstance(roles, dict):
+            roles = {}
+        self._noise_slots: set[int] = set()
+        self._obs_queues: dict[int, deque[np.ndarray]] = {}
+        for i, in_shape in enumerate(program.input_shapes):
+            name = names[i] if names is not None else None
+            role = roles.get(name) if name is not None else None
+            if role == NOISE or (role is None and name == NOISE):
+                self._noise_slots.add(i)
+            elif (
+                self.n_obs_steps > 1
+                and role in _HISTORY_ROLES
+                and len(in_shape) >= 3
+                and in_shape[0] == 1
+                and in_shape[1] == self.n_obs_steps
+            ):
+                self._obs_queues[i] = deque(maxlen=self.n_obs_steps)
+
+        if isinstance(seed, np.random.Generator):
+            self._rng = seed
+        else:
+            self._rng = np.random.default_rng(seed)
         self._actions: deque[np.ndarray] = deque()
 
     @property
@@ -90,10 +132,20 @@ class VeltaPolicy:
         return self.program.mode
 
     def reset(self) -> None:
-        """Drop queued actions, as at an episode boundary."""
+        """Drop queued actions and observation history, as at an episode boundary."""
         self._actions.clear()
+        for queue in self._obs_queues.values():
+            queue.clear()
 
-    def _inputs(self, observation) -> tuple[np.ndarray, ...]:
+    def _sample_noise(self, index: int) -> np.ndarray:
+        return self._rng.standard_normal(
+            self.program.input_shapes[index], dtype=np.float32
+        )
+
+    def _raw_inputs(
+        self, observation, *, sample_noise: bool
+    ) -> list[np.ndarray | None]:
+        shapes = self.program.input_shapes
         if isinstance(observation, Mapping):
             names = self.program.input_names
             if names is None or None in names:
@@ -104,18 +156,57 @@ class VeltaPolicy:
                 raise ValueError(
                     "This file has duplicate input names. Pass arrays in input order"
                 )
-            missing = [n for n in names if n not in observation]
+            missing = []
+            values: list[np.ndarray | None] = []
+            for i, name in enumerate(names):
+                if name in observation:
+                    x = observation[name]
+                    values.append(x if type(x) is np.ndarray else np.asarray(x))
+                elif i in self._noise_slots:
+                    values.append(self._sample_noise(i) if sample_noise else None)
+                else:
+                    missing.append(name)
             if missing:
                 raise KeyError(f"Observation lacks {', '.join(missing)}")
-            observation = [observation[n] for n in names]
-        elif isinstance(observation, np.ndarray) or not isinstance(
-            observation, Sequence
-        ):
-            observation = (observation,)
-        return tuple(x if type(x) is np.ndarray else np.asarray(x) for x in observation)
+            return values
+        if isinstance(observation, np.ndarray) or not isinstance(observation, Sequence):
+            items = [observation]
+        else:
+            items = list(observation)
+        values = [x if type(x) is np.ndarray else np.asarray(x) for x in items]
+        if len(values) == len(shapes) - 1 and (len(shapes) - 1) in self._noise_slots:
+            values.append(self._sample_noise(len(shapes) - 1) if sample_noise else None)
+        return values
 
-    def _chunk(self, observation) -> np.ndarray:
-        xs = self._inputs(observation)
+    def _apply_history(
+        self, values: list[np.ndarray | None], *, mutate: bool
+    ) -> tuple[np.ndarray, ...]:
+        if not self._obs_queues:
+            return tuple(values)  # type: ignore[arg-type]
+        shapes = self.program.input_shapes
+        out = list(values)
+        for i, queue in self._obs_queues.items():
+            if i >= len(out) or out[i] is None:
+                continue
+            x = out[i]
+            expected = shapes[i]
+            single = (1, *expected[2:])
+            if x.shape == single:
+                if mutate:
+                    if not queue:
+                        queue.extend([x] * self.n_obs_steps)
+                    else:
+                        queue.append(x)
+                    frames = list(queue)
+                else:
+                    if queue:
+                        frames = [*list(queue)[1:], x]
+                    else:
+                        frames = [x] * self.n_obs_steps
+                out[i] = np.stack(frames, axis=1)
+        return tuple(out)  # type: ignore[arg-type]
+
+    def _run_chunk(self, xs: tuple[np.ndarray, ...]) -> np.ndarray:
         if self.program.backend == "native" or self.program._read is np.asarray:
             chunk = self.program(*xs)
         else:
@@ -125,20 +216,32 @@ class VeltaPolicy:
         return chunk.reshape(1, self.chunk_size, -1)
 
     def predict_action_chunk(self, *observation) -> np.ndarray:
-        """Predict (1, chunk_size, dim) without changing the queue.
+        """Predict (1, chunk_size, dim) without changing action or history queues.
 
         Pass one dict of named inputs, or the arrays positionally.
         """
-        if len(observation) == 1 and isinstance(observation[0], Mapping):
-            return self._chunk(observation[0])
-        return self._chunk(observation)
+        obs = (
+            observation[0]
+            if len(observation) == 1 and isinstance(observation[0], Mapping)
+            else observation
+        )
+        raw = self._raw_inputs(obs, sample_noise=True)
+        return self._run_chunk(self._apply_history(raw, mutate=False))
 
     def select_action(self, observation) -> np.ndarray:
-        """Return (1, dim). Only the first tick of each chunk uses the observation.
+        """Return (1, dim). Updates history every tick; infers when action queue empties.
 
         ``observation`` is a dict of named inputs or a sequence in input order.
         """
-        if not self._actions:
-            chunk = self._chunk(observation)
+        if self._obs_queues:
+            need_chunk = not self._actions
+            raw = self._raw_inputs(observation, sample_noise=need_chunk)
+            xs = self._apply_history(raw, mutate=True)
+            if need_chunk:
+                chunk = self._run_chunk(xs)
+                self._actions.extend(chunk[:, : self.n_action_steps].swapaxes(0, 1))
+        elif not self._actions:
+            raw = self._raw_inputs(observation, sample_noise=True)
+            chunk = self._run_chunk(tuple(raw))  # type: ignore[arg-type]
             self._actions.extend(chunk[:, : self.n_action_steps].swapaxes(0, 1))
         return self._actions.popleft()
