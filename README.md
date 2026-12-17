@@ -41,7 +41,7 @@ source .venv/bin/activate
 make -C runtime          # builds libvelta and velta-run
 ```
 
-On Apple silicon, add `make -C kernels/metal` for Metal GPU execution. On NVIDIA GPUs (`sm_86`/`sm_87`), run `make -C kernels/cuda`.
+On Apple silicon, add `make -C kernels/metal` for Metal GPU execution. On NVIDIA GPUs (`sm_80`–`sm_90` + PTX), run `make -C kernels/cuda`.
 
 ### Compile and run from Python
 

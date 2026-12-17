@@ -1,10 +1,16 @@
 include ../../runtime/abi.mk
 
 NVCC ?= $(or $(shell command -v nvcc),/opt/cuda/bin/nvcc)
-ARCH ?= -gencode arch=compute_86,code=sm_86 -gencode arch=compute_87,code=sm_87
+ARCH ?= -gencode arch=compute_80,code=sm_80 \
+        -gencode arch=compute_86,code=sm_86 \
+        -gencode arch=compute_87,code=sm_87 \
+        -gencode arch=compute_89,code=sm_89 \
+        -gencode arch=compute_90,code=sm_90 \
+        -gencode arch=compute_90,code=compute_90
 # Release packages set LINEINFO= to drop source line tables.
 LINEINFO ?= -lineinfo
-FLAGS = -std=c++17 -O3 $(LINEINFO) -Xcompiler=-fPIC,-fvisibility=hidden,-Wall,-Wextra $(ARCH) -I../../runtime
+NVCC_THREADS ?= 0
+FLAGS = -std=c++17 -O3 $(LINEINFO) --threads $(NVCC_THREADS) -Xcompiler=-fPIC,-fvisibility=hidden,-Wall,-Wextra $(ARCH) -I../../runtime
 OBJECTS = backend.o exact.o fast.o
 
 libvelta_cuda.so: $(OBJECTS)

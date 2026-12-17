@@ -1,6 +1,8 @@
 """Compile kernels/cuda from the enclosing checkout and bundle libvelta_cuda.so.
 
-Set VELTA_CUDA_ARCHS to a comma-separated list of SM versions (default 86,87).
+Set VELTA_CUDA_ARCHS to a comma-separated list of SM versions
+(default 80,86,87,89,90). A forward-compatible PTX image for the highest target
+is appended automatically unless VELTA_CUDA_PTX=0.
 """
 
 import os
@@ -29,8 +31,19 @@ class CudaBuildHook(BuildHookInterface):
         )
         for name in ("runtime", "kernels/cuda"):
             shutil.copytree(checkout / name, self.tmp / name, ignore=skip)
-        archs = os.getenv("VELTA_CUDA_ARCHS", "86,87").replace(",", " ").split()
-        gencode = " ".join(f"-gencode arch=compute_{a},code=sm_{a}" for a in archs)
+        archs = (
+            os.getenv("VELTA_CUDA_ARCHS", "80,86,87,89,90").replace(",", " ").split()
+        )
+        if not archs:
+            raise RuntimeError("VELTA_CUDA_ARCHS must list at least one SM target")
+        gencode_flags = [f"-gencode arch=compute_{a},code=sm_{a}" for a in archs]
+        ptx = os.getenv("VELTA_CUDA_PTX", "").strip()
+        if ptx != "0":
+            ptx_arch = ptx or max(archs, key=lambda a: int(a))
+            gencode_flags.append(
+                f"-gencode arch=compute_{ptx_arch},code=compute_{ptx_arch}"
+            )
+        gencode = " ".join(gencode_flags)
         cuda = self.tmp / "kernels" / "cuda"
         make = ["make", "-j3", "-C", str(cuda), f"ARCH={gencode}", "LINEINFO="]
         result = subprocess.run(make, capture_output=True, text=True)

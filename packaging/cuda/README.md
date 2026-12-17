@@ -16,8 +16,8 @@ Neither package is on PyPI yet. Build both wheels from the same Velta checkout w
 
 ```sh
 uv build --wheel                                  # velta
-uv build --wheel packaging/cuda                   # velta-cuda (sm_86, sm_87)
+uv build --wheel packaging/cuda                   # velta-cuda (sm_80..90 + PTX)
 VELTA_CUDA_ARCHS=86 uv build --wheel packaging/cuda
 ```
 
-`VELTA_CUDA_ARCHS` takes a comma-separated list of SM targets (default `86,87`). Wheel builds drop `-lineinfo`, strip symbols, and link the CUDA runtime statically so target machines need only an NVIDIA driver. Linux only; verified on RTX 3090.
+`VELTA_CUDA_ARCHS` takes a comma-separated list of SM targets (default `80,86,87,89,90`, plus a forward-compatible PTX image for the highest target unless `VELTA_CUDA_PTX=0`). Wheel builds drop `-lineinfo`, strip symbols, and link the CUDA runtime statically so target machines need only an NVIDIA driver. Linux only; verified on RTX 3090.

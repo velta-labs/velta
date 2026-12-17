@@ -158,7 +158,23 @@ jobs:
     container: nvidia/cuda:12.6.3-devel-ubuntu22.04
     steps:
       - uses: actions/checkout@v4
-      - run: make -C kernels/cuda
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: |
+          make -j3 -C kernels/cuda
+          cuobjdump --list-elf kernels/cuda/libvelta_cuda.so | grep -q sm_80
+          cuobjdump --list-elf kernels/cuda/libvelta_cuda.so | grep -q sm_86
+          cuobjdump --list-elf kernels/cuda/libvelta_cuda.so | grep -q sm_87
+          cuobjdump --list-elf kernels/cuda/libvelta_cuda.so | grep -q sm_89
+          cuobjdump --list-elf kernels/cuda/libvelta_cuda.so | grep -q sm_90
+          cuobjdump --list-ptx kernels/cuda/libvelta_cuda.so | grep -q compute_90
+          uv build --wheel packaging/cuda --out-dir dist
+          unzip -Z1 dist/velta_cuda-*.whl | grep -Fx velta_cuda/libvelta_cuda.so
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-cuda-x86_64
+          path: dist/velta_cuda-*.whl
 
   lerobot:
     if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
