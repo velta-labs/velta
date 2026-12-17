@@ -1,6 +1,7 @@
 import sys
 import unittest
 from importlib.util import find_spec
+from itertools import product
 from unittest.mock import patch
 
 import numpy as np
@@ -316,6 +317,16 @@ class TestCompile(unittest.TestCase):
             ):
                 run(x)
 
+    def test_half_inputs_are_not_supported(self):
+        run = velta.compile(self.model, (self.x,))
+        for dtype in (torch.float16, torch.bfloat16):
+            with self.subTest(dtype=dtype):
+                x = self.x.to(dtype)
+                with self.assertRaisesRegex(ValueError, "example input.*float32"):
+                    velta.compile(self.model, (x,))
+                with self.assertRaisesRegex(ValueError, "input.*float32"):
+                    run(x)
+
     def test_rejects_invalid_compile_inputs(self):
         for shape in ((), (3,), (2, 3), (2, 2, 3)):
             with self.assertRaises(ValueError):
@@ -610,6 +621,58 @@ class TestActivationsAndNorms(unittest.TestCase):
 
         with self.assertRaises(NotImplementedError):
             velta.compile(Bicubic(), (img,))
+
+    def test_conv_transpose1d_geometries(self):
+        torch.manual_seed(13)
+        x = torch.randn(1, 2, 3)
+        for stride in (1, 2, 3):
+            for kernel, pad, out_pad, groups, bias in product(
+                (1, 2, 3, 4), (0, 1), range(stride), (1, 2), (False, True)
+            ):
+                layer = nn.ConvTranspose1d(
+                    2,
+                    2,
+                    kernel,
+                    stride=stride,
+                    padding=pad,
+                    output_padding=out_pad,
+                    groups=groups,
+                    bias=bias,
+                ).eval()
+                with self.subTest(layer=layer):
+                    expected = layer(x)
+                    actual = velta.compile(layer, (x,), arithmetic="float32")(x)
+                    self.assertEqual(actual.shape, expected.shape)
+                    torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+
+    def test_half_frozen_norms_and_embedding(self):
+        class FunctionalNorms(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.weight = nn.Parameter(torch.randn(4))
+                self.register_buffer("bias", torch.randn(4))
+
+            def forward(self, x):
+                return (
+                    F.layer_norm(x, (4,), self.weight, self.bias),
+                    F.group_norm(x, 2, self.weight, self.bias),
+                )
+
+        torch.manual_seed(19)
+        x = torch.randn(1, 4, 4)
+        norm = nn.GroupNorm(2, 4).requires_grad_(False)
+        norm.weight.normal_()
+        norm.bias.normal_()
+        for model, arg in (
+            (norm.half(), x),
+            (FunctionalNorms().half(), x),
+            (nn.Embedding(5, 4).bfloat16(), torch.tensor([[0, 4, 2]])),
+        ):
+            with self.subTest(model=model):
+                run = velta.compile(model.eval(), (arg,), arithmetic="float32")
+                torch.testing.assert_close(
+                    run(arg), model.float()(arg), atol=1e-6, rtol=1e-5
+                )
 
     def test_half_checkpoints_pad_convtranspose1d_and_softmax(self):
         # 1. Half-precision (fp16 / bf16) frozen checkpoints upcast cleanly.

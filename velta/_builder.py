@@ -1,5 +1,7 @@
 """Static value graph shared by the PyTorch and tinygrad tracers."""
 
+from functools import partial
+
 import numpy as np
 
 from ._infer import infer_spec
@@ -24,7 +26,7 @@ def prune_outputs(nodes: list[Layer], outputs: tuple[int, ...], n: int):
 class GraphBuilder:
     """Intern tensors by identity and infer shapes while source locations are known."""
 
-    def __init__(self, specs: tuple[Input, ...], check, to_numpy):
+    def __init__(self, specs: tuple[Input, ...], check, to_numpy, *, check_buffer=None):
         self.n = len(specs)
         self.shapes = [x.shape for x in specs]
         self.dtypes = [x.dtype for x in specs]
@@ -32,14 +34,20 @@ class GraphBuilder:
         self._frozen: set[int] = set()
         self.folds: dict = {}
         self._check = check
+        # Standalone constants can include masks and indices. By default they
+        # have the frontend's operand types, while layer weights are floating.
+        self._check_buffer = check_buffer or partial(check, operand=True)
         self._to_numpy = to_numpy
         self._arrays = {}
         self._params: dict[int, int] = {}
 
-    def parameter(self, x, name, *, operand=False, split=False, transposed=False):
+    def parameter(self, x, name, *, split=False, transposed=False):
         if x is None:
             return None
-        self._check(x, name, operand=operand)
+        self._check(x, name, operand=False)
+        return self._array(x, name, split, transposed)
+
+    def _array(self, x, name, split=False, transposed=False):
         key = id(x), split, transposed
         if key not in self._arrays:
             a = self._to_numpy(x, name)
@@ -51,7 +59,8 @@ class GraphBuilder:
 
     def param(self, x, path):
         if id(x) not in self._params:
-            array = self.parameter(x, path, operand=True)
+            self._check_buffer(x, path)
+            array = self._array(x, path)
             self._params[id(x)] = self.emit(path, Param(array))
         return self._params[id(x)]
 

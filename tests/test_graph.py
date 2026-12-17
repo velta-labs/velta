@@ -32,6 +32,28 @@ class TestGraph(unittest.TestCase):
         torch.testing.assert_close(program(x), model(x), rtol=1e-5, atol=1e-6)
         return program
 
+    def test_frozen_parameters_and_buffers(self):
+        class Frozen(nn.Module):
+            def __init__(self, dtype):
+                super().__init__()
+                self.scale = nn.Parameter(torch.randn(4, dtype=torch.float16))
+                self.register_buffer("offset", torch.randn(4, dtype=torch.bfloat16))
+                self.register_buffer("positions", torch.tensor([0, 1, 2], dtype=dtype))
+                self.register_buffer("mask", torch.tensor([True, False, True]))
+
+            def forward(self, x, indices):
+                allowed = (self.positions <= indices.unsqueeze(1)) <= self.mask
+                y = x * self.scale + self.offset
+                return F.scaled_dot_product_attention(y, y, y, attn_mask=allowed)
+
+        x = torch.randn(1, 1, 3, 4)
+        indices = torch.tensor([0, 1, 2])
+        for dtype in (torch.int32, torch.int64):
+            with self.subTest(dtype=dtype):
+                model = Frozen(dtype).eval()
+                run = velta.compile(model, (x, indices))
+                torch.testing.assert_close(run(x, indices), model(x, indices))
+
     def test_pooling(self):
         x = -torch.rand(1, 2, 5, 8)
         for op in (
