@@ -831,6 +831,11 @@ kernel void k_gemm_64(constant GemmArgs &a [[buffer(0)]], uint3 group [[threadgr
 #undef XLD
 
 #if VELTA_FAST
+constant float Q4_F32[16] = {
+    0.0f,  1.0f,  2.0f,  3.0f,  4.0f,  5.0f,  6.0f,  7.0f,
+    -8.0f, -7.0f, -6.0f, -5.0f, -4.0f, -3.0f, -2.0f, -1.0f,
+};
+
 // ---------------------------------------------------------------------------
 // Fast SIMD-cooperative decode GEMV (M <= 4, Linear).
 // 4 SIMD groups per threadgroup (128 threads), 1 output channel per SIMD group.
@@ -860,34 +865,76 @@ kernel void k_gemv(constant GemmArgs &a [[buffer(0)]], uint3 group [[threadgroup
                   (a.xtype == T_F32 && ((ulong(a.x) & 15u) == 0u)));
 
     if (a.wtype == T_Q4) {
-        // Keep unscaled group accumulation (zero overflow on huge scales).
+        // 8 lanes per group-64 (4 groups per SIMD step): vectorized uchar4 + ushort4 loads,
+        // 3-step 8-lane shuffle keeps exact unscaled group sums (zero overflow on huge scales).
         uint groups = (a.K + uint(M_Q4_GROUP) - 1u) / uint(M_Q4_GROUP), q4s = (a.K + 1u) / 2u;
         const device uchar *wrow = a.w + ulong(n) * q4s;
-        for (uint g64 = 0; g64 < groups; g64++) {
-            uint k = g64 * uint(M_Q4_GROUP) + lane * 2u;
-            uchar byte = k < a.K ? wrow[k >> 1] : 0u;
-            float w0 = k < a.K ? float(int((byte & 15u) ^ 8u) - 8) : 0.0f;
-            float w1 = (k + 1u) < a.K ? float(int((byte >> 4) ^ 8u) - 8) : 0.0f;
-            float sc = decode(a.qscale[n * groups + g64]);
-            float x0 = k < a.K ? readf(a.x, a.xtype, k) : 0.0f;
-            float x1 = (k + 1u) < a.K ? readf(a.x, a.xtype, k + 1u) : 0.0f;
-            acc0 = fma(simd_sum(fma(x0, w0, x1 * w1)), sc, acc0);
+        bool q4_vec = x_vec && ((a.K & 7u) == 0u) && ((ulong(a.w) & 3u) == 0u);
+        uint sub = lane & 7u, grp_off = lane >> 3;
+        for (uint g4 = 0; g4 < groups; g4 += 4u) {
+            uint g = g4 + grp_off;
+            uint k = g * uint(M_Q4_GROUP) + sub * 8u;
+            float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+            if (g < groups && k < a.K) {
+                if (q4_vec && k + 8u <= a.K) {
+                    uchar4 b4 = ((const device uchar4 *)wrow)[k >> 3];
+                    float4 wlo = float4(Q4_F32[b4.x & 15u], Q4_F32[b4.x >> 4],
+                                        Q4_F32[b4.y & 15u], Q4_F32[b4.y >> 4]);
+                    float4 whi = float4(Q4_F32[b4.z & 15u], Q4_F32[b4.z >> 4],
+                                        Q4_F32[b4.w & 15u], Q4_F32[b4.w >> 4]);
+                    d0 = dot(gemv_load_x4(a, true, 0u, k), wlo) +
+                         dot(gemv_load_x4(a, true, 0u, k + 4u), whi);
+                    if (M > 1u)
+                        d1 = dot(gemv_load_x4(a, true, 1u, k), wlo) +
+                             dot(gemv_load_x4(a, true, 1u, k + 4u), whi);
+                    if (M > 2u)
+                        d2 = dot(gemv_load_x4(a, true, 2u, k), wlo) +
+                             dot(gemv_load_x4(a, true, 2u, k + 4u), whi);
+                    if (M > 3u)
+                        d3 = dot(gemv_load_x4(a, true, 3u, k), wlo) +
+                             dot(gemv_load_x4(a, true, 3u, k + 4u), whi);
+                } else {
+                    for (uint j = 0; j < 8u && k + j < a.K; j++) {
+                        uint kj = k + j;
+                        uchar byte = wrow[kj >> 1];
+                        float wv = Q4_F32[(kj & 1u) ? (byte >> 4) : (byte & 15u)];
+                        d0 = fma(readf(a.x, a.xtype, kj), wv, d0);
+                        if (M > 1u) d1 = fma(readf(a.x, a.xtype, a.K + kj), wv, d1);
+                        if (M > 2u) d2 = fma(readf(a.x, a.xtype, 2u * a.K + kj), wv, d2);
+                        if (M > 3u) d3 = fma(readf(a.x, a.xtype, 3u * a.K + kj), wv, d3);
+                    }
+                }
+            }
+            d0 += simd_shuffle_xor(d0, 4u);
+            d0 += simd_shuffle_xor(d0, 2u);
+            d0 += simd_shuffle_xor(d0, 1u);
             if (M > 1u) {
-                float y0 = k < a.K ? readf(a.x, a.xtype, a.K + k) : 0.0f;
-                float y1 = (k + 1u) < a.K ? readf(a.x, a.xtype, a.K + k + 1u) : 0.0f;
-                acc1 = fma(simd_sum(fma(y0, w0, y1 * w1)), sc, acc1);
+                d1 += simd_shuffle_xor(d1, 4u);
+                d1 += simd_shuffle_xor(d1, 2u);
+                d1 += simd_shuffle_xor(d1, 1u);
             }
             if (M > 2u) {
-                float y0 = k < a.K ? readf(a.x, a.xtype, 2u * a.K + k) : 0.0f;
-                float y1 = (k + 1u) < a.K ? readf(a.x, a.xtype, 2u * a.K + k + 1u) : 0.0f;
-                acc2 = fma(simd_sum(fma(y0, w0, y1 * w1)), sc, acc2);
+                d2 += simd_shuffle_xor(d2, 4u);
+                d2 += simd_shuffle_xor(d2, 2u);
+                d2 += simd_shuffle_xor(d2, 1u);
             }
             if (M > 3u) {
-                float y0 = k < a.K ? readf(a.x, a.xtype, 3u * a.K + k) : 0.0f;
-                float y1 = (k + 1u) < a.K ? readf(a.x, a.xtype, 3u * a.K + k + 1u) : 0.0f;
-                acc3 = fma(simd_sum(fma(y0, w0, y1 * w1)), sc, acc3);
+                d3 += simd_shuffle_xor(d3, 4u);
+                d3 += simd_shuffle_xor(d3, 2u);
+                d3 += simd_shuffle_xor(d3, 1u);
+            }
+            if (sub == 0u && g < groups) {
+                float sc = decode(a.qscale[n * groups + g]);
+                acc0 = fma(d0, sc, acc0);
+                if (M > 1u) acc1 = fma(d1, sc, acc1);
+                if (M > 2u) acc2 = fma(d2, sc, acc2);
+                if (M > 3u) acc3 = fma(d3, sc, acc3);
             }
         }
+        acc0 = simd_sum(acc0);
+        if (M > 1u) acc1 = simd_sum(acc1);
+        if (M > 2u) acc2 = simd_sum(acc2);
+        if (M > 3u) acc3 = simd_sum(acc3);
     } else if (a.wtype == T_Q8 && (a.K & 3u) == 0u) {
         const device char4 *wrow = (const device char4 *)(a.w + ulong(n) * a.K);
         uint k4n = a.K >> 2;
@@ -948,10 +995,6 @@ kernel void k_gemv(constant GemmArgs &a [[buffer(0)]], uint3 group [[threadgroup
 // Conv2d stages X in [k][m] layout (xs[dk * 68 + pm]) for coalesced NCHW loads
 // and zero bank conflicts on write, with padded OSTR=68 half-tile epilogue.
 
-constant float Q4_F32[16] = {
-    0.0f,  1.0f,  2.0f,  3.0f,  4.0f,  5.0f,  6.0f,  7.0f,
-    -8.0f, -7.0f, -6.0f, -5.0f, -4.0f, -3.0f, -2.0f, -1.0f,
-};
 #if VELTA_BFLOAT
 constant ushort Q4_BF16[16] = {
     0x0000, 0x3f80, 0x4000, 0x4040, 0x4080, 0x40a0, 0x40c0, 0x40e0,
@@ -1175,6 +1218,7 @@ kernel void k_mma_lin_sub(constant GemmArgs &a [[buffer(0)]],
     constexpr int SM = BM / 16, SN = BN / 32, NT = SM * SN * 32;
     alignas(16) threadgroup T xs[BM * TLD];
     alignas(16) threadgroup T ws[BN * TLD];
+    threadgroup float sc_smem[Q4 ? BN : 1];
     uint m0 = group.x * uint(BM), n0 = group.y * uint(BN);
     uint sm = sg / uint(SN), sn = sg % uint(SN),
          groups = (a.K + uint(M_Q4_GROUP) - 1u) / uint(M_Q4_GROUP);
@@ -1188,8 +1232,13 @@ kernel void k_mma_lin_sub(constant GemmArgs &a [[buffer(0)]],
     const threadgroup T *xp = xs + sm * 16u * uint(TLD), *wp = ws + sn * 32u * uint(TLD);
 
     for (uint k0 = 0; k0 < a.K; k0 += uint(TBK)) {
+        bool do_fold = Q4 && ((k0 + uint(TBK)) % uint(M_Q4_GROUP) == 0u || k0 + uint(TBK) >= a.K);
         stage_lin_x<T, BM, TBK, TLD, NT>(a, xs, m0, k0, tid, x_vec);
         stage_w<T, Q4, BN, TBK, TLD, NT>(a, ws, n0, 0u, k0, tid, w_vec);
+        if (do_fold && tid < uint(BN)) {
+            uint n = n0 + tid;
+            sc_smem[tid] = n < a.N ? decode(a.qscale[n * groups + k0 / uint(M_Q4_GROUP)]) : 0.0f;
+        }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         for (uint kk = 0; kk < uint(TBK); kk += 8u) {
             simdgroup_matrix<T, 8, 8> x0, x1, w0, w1, w2, w3;
@@ -1201,16 +1250,15 @@ kernel void k_mma_lin_sub(constant GemmArgs &a [[buffer(0)]],
             simdgroup_load(w3, wp + 24u * uint(TLD) + kk, uint(TLD), ulong2(0, 0), true);
             MAC8x4(0) MAC8x4(1)
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (Q4 && ((k0 + uint(TBK)) % uint(M_Q4_GROUP) == 0u || k0 + uint(TBK) >= a.K)) {
+        if (do_fold) {
             float2 sc[4];
             for (uint j = 0; j < 4u; j++) {
-                uint n = n0 + sn * 32u + j * 8u + fn, at = n * groups + k0 / uint(M_Q4_GROUP);
-                sc[j] = float2(n < a.N ? decode(a.qscale[at]) : 0.0f,
-                               n + 1u < a.N ? decode(a.qscale[at + groups]) : 0.0f);
+                uint off = sn * 32u + j * 8u + fn;
+                sc[j] = float2(sc_smem[off], sc_smem[off + 1u]);
             }
             FOLD4(0) FOLD4(1)
         }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
     if (Q4) {
         TAKE4(0) TAKE4(1)
