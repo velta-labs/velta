@@ -53,7 +53,8 @@ class CudaBuildHook(BuildHookInterface):
         subprocess.run(["strip", "--strip-unneeded", str(library)], check=False)
         build_data["force_include"][str(library)] = "velta_cuda/libvelta_cuda.so"
         # The library is loaded through ctypes, so any Python 3 can use it.
-        platform = sysconfig.get_platform().replace("-", "_").replace(".", "_")
+        platform = os.getenv("VELTA_WHEEL_PLATFORM") or sysconfig.get_platform()
+        platform = platform.replace("-", "_").replace(".", "_")
         build_data["pure_python"] = False
         build_data["tag"] = f"py3-none-{platform}"
 

@@ -23,6 +23,17 @@ DEVICES = {"cpu": 0, "cuda": 1, "metal": 2}
 MODES = {"exact": 0, "fast": 1}
 
 
+def _reset_after_fork():
+    # A vanished thread may own the cache lock or any cached context's lock.
+    global _lock
+    _lock = Lock()
+    _owners.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=_reset_after_fork)
+
+
 class _Info(ct.Structure):
     _fields_ = [
         ("dtype", ct.c_int32),

@@ -4,14 +4,18 @@ import ctypes as ct
 import mmap
 import os
 import shutil
+import signal
 import stat
 import subprocess
 import sys
 import unittest
+import warnings
 import weakref
 from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Event, Thread
+from time import monotonic, sleep
 from unittest.mock import patch
 
 import numpy as np
@@ -57,6 +61,55 @@ def standalone(program, *inputs, mode="exact", threads=2):
 
 @unittest.skipUnless(shutil.which("make") and shutil.which("cc"), "needs make and cc")
 class TestNative(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "fork"), "needs os.fork")
+    def test_fork_with_locked_context(self):
+        # Warm the worker pool, then fork with both Python locks held but no
+        # in-flight native call. The child must create a new context and pool.
+        x = np.ones((1, 65536), dtype="f4")
+        p = build("bf16-int8", (x,), [("neg", (0,))])
+        expected = p.run_native(x, threads=2)
+        context = _native._context(p, 0, threads=2)
+        locked, release = Event(), Event()
+
+        def hold_locks():
+            with context.lock, _native._lock:
+                locked.set()
+                release.wait()
+
+        worker = Thread(target=hold_locks)
+        worker.start()
+        try:
+            self.assertTrue(locked.wait(timeout=5))
+            with warnings.catch_warnings():
+                warnings.filterwarnings(
+                    "ignore", category=DeprecationWarning, message=".*fork.*"
+                )
+                pid = os.fork()
+            if pid == 0:
+                try:
+                    actual = p.run_native(x, threads=2)
+                    ok = np.array_equal(actual, expected)
+                except BaseException:
+                    os._exit(1)
+                os._exit(0 if ok else 2)
+        finally:
+            release.set()
+            worker.join()
+
+        deadline = monotonic() + 10
+        while True:
+            done, status = os.waitpid(pid, os.WNOHANG)
+            if done:
+                self.assertEqual(os.waitstatus_to_exitcode(status), 0)
+                break
+            if monotonic() >= deadline:
+                os.kill(pid, signal.SIGKILL)
+                os.waitpid(pid, 0)
+                self.fail("Child inference deadlocked after fork")
+            sleep(0.01)
+        self.assertIs(_native._context(p, 0, threads=2), context)
+        np.testing.assert_array_equal(p.run_native(x, threads=2), expected)
+
     @unittest.skipUnless(shutil.which("nm"), "needs nm")
     def test_public_symbols(self):
         path = _native._build()

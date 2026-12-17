@@ -139,12 +139,14 @@ jobs:
       - name: Build and verify multi-SM + PTX CUDA wheel
         env:
           VELTA_CUDA_ARCHS: ${{ matrix.cuda_archs }}
+          VELTA_WHEEL_PLATFORM: manylinux_2_35_${{ matrix.arch }}
         run: |
           uv build --wheel packaging/cuda --out-dir dist
           uv run --no-project python - <<'PY'
           import glob, os, subprocess, tempfile, zipfile
           wheels = glob.glob("dist/velta_cuda-*.whl")
           assert len(wheels) == 1, wheels
+          assert wheels[0].endswith(f"-{os.environ['VELTA_WHEEL_PLATFORM']}.whl"), wheels
           expected = [f"sm_{a}" for a in os.environ["VELTA_CUDA_ARCHS"].split(",")]
           with zipfile.ZipFile(wheels[0]) as zf:
               assert "velta_cuda/libvelta_cuda.so" in zf.namelist(), zf.namelist()
@@ -190,6 +192,9 @@ jobs:
           pattern: dist-*
           path: release-assets
           merge-multiple: true
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
       - name: Check metadata and compute SHA-256 sums
         run: |
           uvx twine check release-assets/*.whl release-assets/*.tar.gz
@@ -198,6 +203,7 @@ jobs:
       - name: Create or update GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
             gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber

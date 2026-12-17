@@ -2,12 +2,12 @@
 //
 // Persistent worker threads are spawned lazily up to min(threads, VELTA_POOL_MAX).
 // The calling thread runs tid=0 immediately while workers execute tid=1..n-1.
-// Each worker has its own generation slot so partial dispatches (n < spawned+1)
-// never wake or race with idle workers. Workers spin briefly between consecutive
-// layers of one velta_run() for sub-microsecond dispatch, then park on
-// pthread_cond_wait (0% idle CPU). Concurrent velta_run() calls from multiple
-// user threads never block each other: the first caller owns the pool via
-// trylock and concurrent callers run serially.
+// On partial dispatches the shared wake_cv may transiently wake idle workers.
+// They recheck their own slot->gen and sleep again without reading the dispatch.
+// Workers spin briefly between layers of one velta_run() for sub-microsecond
+// dispatch, then park on pthread_cond_wait (0% idle CPU). Concurrent calls
+// never block each other: the first caller owns the pool via trylock and
+// concurrent callers run serially.
 
 #if !defined(__APPLE__) && !defined(_POSIX_C_SOURCE)
 #define _POSIX_C_SOURCE 200809L
@@ -66,22 +66,14 @@ static velta_pool g_pool = {
 static pthread_once_t g_atfork_once = PTHREAD_ONCE_INIT;
 
 static void pool_after_fork(void) {
-    // In a forked child, worker threads no longer exist; reset pool cleanly.
-    pthread_mutex_init(&g_pool.dispatch_mu, NULL);
-    pthread_mutex_init(&g_pool.wake_mu, NULL);
-    pthread_cond_init(&g_pool.wake_cv, NULL);
-    atomic_store_explicit(&g_pool.remaining, 0, memory_order_relaxed);
-    atomic_store_explicit(&g_pool.stop, false, memory_order_relaxed);
-    g_pool.fn = NULL;
-    g_pool.arg = NULL;
-    g_pool.count = 0;
-    g_pool.active = 0;
-    g_pool.spawned = 0;
-    for (int i = 0; i < VELTA_POOL_MAX; i++) {
-        atomic_store_explicit(&g_pool.slots[i].gen, 0, memory_order_relaxed);
-        atomic_store_explicit(&g_pool.slots[i].sleeping, 0, memory_order_relaxed);
-        g_pool.slots[i].tid = 0;
-    }
+    // Callers must not fork concurrently with an in-flight velta_run().
+    // Only the forking thread survives. Discard inherited waiter state without
+    // joining vanished threads or calling non-async-signal-safe pthread APIs.
+    g_pool = (velta_pool){
+        .dispatch_mu = PTHREAD_MUTEX_INITIALIZER,
+        .wake_mu = PTHREAD_MUTEX_INITIALIZER,
+        .wake_cv = PTHREAD_COND_INITIALIZER,
+    };
 }
 
 static void register_atfork(void) { (void)pthread_atfork(NULL, NULL, pool_after_fork); }
@@ -145,6 +137,11 @@ void velta_parallel_for(int threads, size_t count, velta_work_fn fn, void *arg) 
         fn(0, count, 0, arg);
         return;
     }
+    if (atomic_load_explicit(&g_pool.stop, memory_order_relaxed)) {
+        pthread_mutex_unlock(&g_pool.dispatch_mu);
+        fn(0, count, 0, arg);
+        return;
+    }
     pthread_once(&g_atfork_once, register_atfork);
 
     int n = threads;
@@ -202,11 +199,13 @@ void velta_parallel_for(int threads, size_t count, velta_work_fn fn, void *arg) 
 }
 
 __attribute__((destructor)) static void velta_pool_shutdown(void) {
-    if (!g_pool.spawned) return;
+    // Let the active dispatcher collect every worker before asking them to exit.
+    pthread_mutex_lock(&g_pool.dispatch_mu);
     pthread_mutex_lock(&g_pool.wake_mu);
     atomic_store_explicit(&g_pool.stop, true, memory_order_seq_cst);
     pthread_cond_broadcast(&g_pool.wake_cv);
     pthread_mutex_unlock(&g_pool.wake_mu);
     for (int i = 0; i < g_pool.spawned; i++) pthread_join(g_pool.threads[i], NULL);
     g_pool.spawned = 0;
+    pthread_mutex_unlock(&g_pool.dispatch_mu);
 }

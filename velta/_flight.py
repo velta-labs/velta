@@ -7,6 +7,7 @@ import struct
 import zlib
 from collections import deque
 from hashlib import sha256
+from math import prod
 from pathlib import Path
 from time import perf_counter_ns, time_ns
 
@@ -107,7 +108,10 @@ class FlightRecorder:
         self.deadline_misses = 0
 
     def call(self, *inputs):
-        """Execute the program once and append the tick record to the ring buffer."""
+        """Record one tick. Latency and deadlines cover only the program call.
+
+        Input normalization, output hashing and compression are outside the timer.
+        """
         xs = _normalize_inputs(self.program, inputs)
         ts = time_ns()
         t0 = perf_counter_ns()
@@ -191,8 +195,6 @@ def _parse_log(data: bytes) -> tuple[dict, list[dict]]:
         pos += digest_bytes
         raw = body[pos : pos + payload_len]
         pos += payload_len
-        if flags & _FLAG_COMPRESSED:
-            raw = zlib.decompress(raw)
         records.append(
             {
                 "tick": tick,
@@ -200,21 +202,37 @@ def _parse_log(data: bytes) -> tuple[dict, list[dict]]:
                 "recorded_latency_ms": dt / 1e6,
                 "deadline_miss": bool(flags & _FLAG_DEADLINE_MISS),
                 "output_sha256": digests,
-                "raw_inputs": raw,
+                "payload": raw,
+                "compressed": bool(flags & _FLAG_COMPRESSED),
             }
         )
+    if not records:
+        raise ValueError("Flight log contains no tick records")
     return header, records
 
 
-def _unpack_inputs(raw: bytes, specs: list[list]) -> tuple[np.ndarray, ...]:
+def _unpack_inputs(raw: bytes, specs, compressed: bool) -> tuple[np.ndarray, ...]:
+    # Bound each tick by the loaded model's specs, never by untrusted log metadata.
+    if compressed:
+        expected_bytes = sum(
+            prod(shape) * np.dtype(dtype).itemsize for dtype, shape in specs
+        )
+        decomp = zlib.decompressobj()
+        try:
+            raw = decomp.decompress(raw, expected_bytes + 1)
+        except zlib.error as exc:
+            raise ValueError("Invalid compressed flight log input payload") from exc
+        if not decomp.eof or decomp.unused_data or len(raw) != expected_bytes:
+            raise ValueError("Invalid compressed flight log input payload")
     xs = []
     pos = 0
     for dtype_name, shape in specs:
         dt = np.dtype(dtype_name)
-        nbytes = int(np.prod(shape)) * dt.itemsize
+        count = prod(shape)
+        nbytes = count * dt.itemsize
         if pos + nbytes > len(raw):
             raise ValueError("Truncated input tensor payload in flight log")
-        arr = np.frombuffer(raw, dtype=dt, count=int(np.prod(shape)), offset=pos)
+        arr = np.frombuffer(raw, dtype=dt, count=count, offset=pos)
         xs.append(arr.reshape(tuple(shape)).copy())
         pos += nbytes
     if pos != len(raw):
@@ -236,6 +254,10 @@ def replay(
         program = load_file(
             program, backend=backend, mode=mode, threads=threads, device=device
         )
+    elif any(value is not None for value in (device, mode, threads, backend)):
+        raise ValueError(
+            "Cannot pass execution overrides when replaying against an already-loaded Program"
+        )
     data = Path(log_path).read_bytes()
     header, records = _parse_log(data)
     actual_sha = _model_sha256(program)
@@ -244,10 +266,12 @@ def replay(
             f"Model SHA-256 mismatch: log recorded {header['model_sha256'][:16]}..., "
             f"but program is {actual_sha[:16]}..."
         )
+    if header["inputs"] != [[s.dtype, list(s.shape)] for s in program._inputs]:
+        raise ValueError("Flight log input specs differ from program")
     mismatches = []
     latencies_ms = []
     for rec in records:
-        xs = _unpack_inputs(rec["raw_inputs"], header["inputs"])
+        xs = _unpack_inputs(rec["payload"], program._inputs, rec["compressed"])
         t0 = perf_counter_ns()
         result = program(*xs)
         latencies_ms.append((perf_counter_ns() - t0) / 1e6)
@@ -311,14 +335,16 @@ def audit(
     if samples < 1 or warmup < 0:
         raise ValueError("samples must be positive and warmup nonnegative")
     path = Path(program_path)
-    target_device = device or "cpu"
+    target_device = "cpu" if device is None else device
     has_native = _native.available()
+    if not has_native and target_device in ("cuda", "metal"):
+        raise RuntimeError(f"{target_device.upper()} audit requires the native runtime")
     exact_backend = "native" if has_native else "numpy"
     exact_prog = load_file(
         path,
         backend=exact_backend,
         mode="exact",
-        device=target_device if has_native else "cpu",
+        device=target_device,
         threads=threads if target_device == "cpu" else None,
     )
     model_sha = _model_sha256(exact_prog)
@@ -359,19 +385,27 @@ def audit(
     exact_timing = _time_program(exact_prog, sample_list[0], warmup, samples)
 
     fast_timing = None
-    max_abs_drift = 0.0
-    max_rms_drift = 0.0
+    max_abs_drift = None
+    max_rms_drift = None
     fast_non_finite = 0
     fast_digests = None
+    fast_outs = None
     if has_native:
-        fast_prog = load_file(
-            path,
-            backend="native",
-            mode="fast",
-            device=target_device,
-            threads=threads if target_device == "cpu" else None,
-        )
-        fast_outs = [_as_tuple(fast_prog(*xs)) for xs in sample_list]
+        try:
+            fast_prog = load_file(
+                path,
+                backend="native",
+                mode="fast",
+                device=target_device,
+                threads=threads if target_device == "cpu" else None,
+            )
+            fast_outs = [_as_tuple(fast_prog(*xs)) for xs in sample_list]
+        except (RuntimeError, ValueError):
+            if max_drift is None:
+                raise
+    if fast_outs is not None:
+        max_abs_drift = 0.0
+        max_rms_drift = 0.0
         fast_digests = []
         for ex_group, fa_group in zip(exact_outs, fast_outs):
             fast_digests.append(
@@ -400,10 +434,13 @@ def audit(
         reasons.append(f"fast mode produced {fast_non_finite} non-finite values")
     if cpu_exact_match is False:
         reasons.append(f"{target_device} exact outputs diverged from CPU exact")
-    if max_drift is not None and max_abs_drift > max_drift:
-        reasons.append(
-            f"fast vs exact max_abs_drift {max_abs_drift:.6g} exceeds --max-drift {max_drift:.6g}"
-        )
+    if max_drift is not None:
+        if max_abs_drift is None:
+            reasons.append("fast mode unavailable; cannot verify max_drift")
+        elif max_abs_drift > max_drift:
+            reasons.append(
+                f"fast vs exact max_abs_drift {max_abs_drift:.6g} exceeds --max-drift {max_drift:.6g}"
+            )
 
     return {
         "passed": len(reasons) == 0,
@@ -412,6 +449,8 @@ def audit(
         "model_sha256": model_sha,
         "arithmetic": exact_prog.arithmetic,
         "device": target_device,
+        "executed_backend": exact_prog.backend,
+        "executed_device": exact_prog.device,
         "parameter_bytes": exact_prog.parameter_bytes,
         "arena_bytes": exact_prog.arena_bytes,
         "num_steps": exact_prog.num_steps,
