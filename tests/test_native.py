@@ -700,7 +700,8 @@ const velta_backend velta_backend_init = {
         exp3 = p3.run_numpy(x3)
         features = _native._lib().velta_cpu_features
         features.restype = ct.c_char_p
-        has_vnni = b"AVX-VNNI" in features()
+        feats = features()
+        has_dot = b"AVX-VNNI" in feats or b"DotProd" in feats
         for threads in (1, 4):
             check(
                 exp3,
@@ -708,8 +709,8 @@ const velta_backend velta_backend_init = {
                 f"im2col t={threads}",
             )
             actual3 = p3.run_native(x3, mode="fast", threads=threads)
-            if has_vnni:
-                check_vnni(exp3, actual3, f"im2col fast vnni t={threads}")
+            if has_dot:
+                check_vnni(exp3, actual3, f"im2col fast dot t={threads}")
             else:
                 check(exp3, actual3, f"im2col fast t={threads}", "fast")
         x1 = rng.standard_normal((1, 19, 17, 19), dtype="f4")
@@ -739,11 +740,14 @@ const velta_backend velta_backend_init = {
         # NaN/Inf/extreme/tiny-span fallbacks, RETURN inputs/outputs, and VELTA_VNNI=0 parity.
         features = _native._lib().velta_cpu_features
         features.restype = ct.c_char_p
-        with patch.dict(os.environ, VELTA_VNNI="0"):
-            self.assertNotIn(b"AVX-VNNI", features())
-        # Runs below force VELTA_VNNI=2, which uses AVX-VNNI only where the CPU has it.
-        with patch.dict(os.environ, VELTA_VNNI="2"):
-            vnni = b"AVX-VNNI" in features()
+        with patch.dict(os.environ, VELTA_VNNI="0", VELTA_SDOT="0"):
+            feats0 = features()
+            self.assertNotIn(b"AVX-VNNI", feats0)
+            self.assertNotIn(b"DotProd", feats0)
+        # Runs below force VELTA_VNNI=2 / VELTA_SDOT=2 where the CPU supports them.
+        with patch.dict(os.environ, VELTA_VNNI="2", VELTA_SDOT="2"):
+            feats2 = features()
+            vnni = b"AVX-VNNI" in feats2 or b"DotProd" in feats2
 
         rng = np.random.default_rng(31)
 
@@ -779,10 +783,29 @@ const velta_backend velta_backend_init = {
                 p = build("bf16-int8", (x,), [(ops.Projection(w, bias), (0,))])
                 exp = p.run_numpy(x)
                 for vnni_val in ("1", "2"):
-                    y = fresh_run(p, x, threads=2, env={"VELTA_VNNI": vnni_val})
+                    y = fresh_run(
+                        p,
+                        x,
+                        threads=2,
+                        env={"VELTA_VNNI": vnni_val, "VELTA_SDOT": vnni_val},
+                    )
                     check_vnni(exp, y, f"vnni linear {m}x{n}x{k} v={vnni_val}")
-                y_no_vnni = fresh_run(p, x, threads=2, env={"VELTA_VNNI": "0"})
+                y_no_vnni = fresh_run(
+                    p, x, threads=2, env={"VELTA_VNNI": "0", "VELTA_SDOT": "0"}
+                )
                 check(exp, y_no_vnni, f"no-vnni linear {m}x{n}x{k}", "fast")
+
+            # Q4 (bf16-int4) odd shapes (exercises ARM64 sdot Q4 path).
+            for m, n, k in ((1, 17, 65), (1, 33, 129), (5, 19, 65), (9, 35, 129)):
+                x4 = rng.standard_normal((1, m, k), dtype="f4")
+                w4 = rng.standard_normal((n, k), dtype="f4")
+                b4 = rng.standard_normal(n, dtype="f4")
+                p4 = build("bf16-int4", (x4,), [(ops.Projection(w4, b4), (0,))])
+                exp4 = p4.run_numpy(x4)
+                y4 = fresh_run(p4, x4, threads=2, env={"VELTA_SDOT": "2"})
+                check_vnni(exp4, y4, f"sdot q4 linear {m}x{n}x{k}")
+                y4_off = fresh_run(p4, x4, threads=2, env={"VELTA_SDOT": "0"})
+                check(exp4, y4_off, f"no-sdot q4 linear {m}x{n}x{k}", "fast")
 
             # All-zero and constant rows in LINEAR.
             x_const = np.zeros((1, 7, 129), dtype="f4")
@@ -795,7 +818,9 @@ const velta_backend velta_backend_init = {
                 "bf16-int8", (x_const,), [(ops.Projection(w_const, b_const), (0,))]
             )
             exp_const = p_const.run_numpy(x_const)
-            y_const = fresh_run(p_const, x_const, env={"VELTA_VNNI": "2"})
+            y_const = fresh_run(
+                p_const, x_const, env={"VELTA_VNNI": "2", "VELTA_SDOT": "2"}
+            )
             # Zero and constant rows have zero quantization error (scale == 0).
             check(exp_const[0, :3], y_const[0, :3], "const rows linear", "fast")
             check_vnni(exp_const, y_const, "all rows const linear")
@@ -818,7 +843,12 @@ const velta_backend velta_backend_init = {
                     "bf16-int8", (x_edge,), [(ops.Projection(w_edge, None), (0,))]
                 )
                 exp_edge = p_edge.run_numpy(x_edge)
-                y_edge = fresh_run(p_edge, x_edge, threads=4, env={"VELTA_VNNI": "2"})
+                y_edge = fresh_run(
+                    p_edge,
+                    x_edge,
+                    threads=4,
+                    env={"VELTA_VNNI": "2", "VELTA_SDOT": "2"},
+                )
                 bad_rows = [0] if m_edge == 1 else [0, 1, 2, 3, 4]
                 # Row 3 adds products near 3e38. The exact scalar fallback for
                 # AVX-VNNI overflows a product to +inf and gets inf - inf = NaN.
@@ -851,7 +881,9 @@ const velta_backend velta_backend_init = {
                 (2, 3),
             )
             exp_ret = p_ret.run_numpy(x_ret, z_ret)
-            y_ret = fresh_run(p_ret, x_ret, z_ret, env={"VELTA_VNNI": "2"})
+            y_ret = fresh_run(
+                p_ret, x_ret, z_ret, env={"VELTA_VNNI": "2", "VELTA_SDOT": "2"}
+            )
             check(exp_ret[0], y_ret[0], "linear RETURN passthrough")
             check_vnni(exp_ret[1], y_ret[1], "linear RETURN input/output")
 
@@ -890,9 +922,13 @@ const velta_backend velta_backend_init = {
                 op = ops.Projection(wc, bias, st, pad, grp)
                 pc = build("bf16-int8", (xc,), [(op, (0,))])
                 exp_c = pc.run_numpy(xc)
-                yc = fresh_run(pc, xc, threads=4, env={"VELTA_VNNI": "2"})
+                yc = fresh_run(
+                    pc, xc, threads=4, env={"VELTA_VNNI": "2", "VELTA_SDOT": "2"}
+                )
                 check_vnni(exp_c, yc, f"vnni conv g={grp} {cin}->{cout}")
-                yc_no = fresh_run(pc, xc, threads=4, env={"VELTA_VNNI": "0"})
+                yc_no = fresh_run(
+                    pc, xc, threads=4, env={"VELTA_VNNI": "0", "VELTA_SDOT": "0"}
+                )
                 check(exp_c, yc_no, f"no-vnni conv g={grp}", "fast")
 
             # Zero-sized dims (M=0, N=0, K=0) and M=1 K>4096 (c->aux spill path).
@@ -902,7 +938,7 @@ const velta_backend velta_backend_init = {
                 pz = build("bf16-int8", (xz,), [(ops.Projection(wz, None), (0,))])
                 check(
                     pz.run_numpy(xz),
-                    fresh_run(pz, xz, env={"VELTA_VNNI": "2"}),
+                    fresh_run(pz, xz, env={"VELTA_VNNI": "2", "VELTA_SDOT": "2"}),
                     f"zero {m0}x{n0}x{k0}",
                 )
             x_long = rng.standard_normal((1, 1, 4161), dtype="f4")
@@ -912,7 +948,7 @@ const velta_backend velta_backend_init = {
             )
             check_vnni(
                 p_long.run_numpy(x_long),
-                fresh_run(p_long, x_long, env={"VELTA_VNNI": "2"}),
+                fresh_run(p_long, x_long, env={"VELTA_VNNI": "2", "VELTA_SDOT": "2"}),
                 "vnni m1 K=4161",
             )
 
@@ -923,14 +959,16 @@ const velta_backend velta_backend_init = {
             op_r = ops.Projection(wr, None, (1, 1), (1, 0, 2, 1), 1)
             pr = build("bf16-int8", (xr, br), [("add", (0, 1)), (op_r, (2,))], (2, 3))
             exp_r = pr.run_numpy(xr, br)
-            yr = fresh_run(pr, xr, br, threads=2, env={"VELTA_VNNI": "2"})
+            yr = fresh_run(
+                pr, xr, br, threads=2, env={"VELTA_VNNI": "2", "VELTA_SDOT": "2"}
+            )
             check(exp_r[0], yr[0], "conv RETURN passthrough")
             check_vnni(exp_r[1], yr[1], "conv RETURN input/output")
 
     def test_vnni_mixed_sign_exact_zero(self):
         # Defect #1: exact zero preservation in mixed-sign G=64 u8 quantization.
         def fresh_run(program, *xs, threads=2, vnni="2"):
-            with patch.dict(os.environ, VELTA_VNNI=vnni):
+            with patch.dict(os.environ, VELTA_VNNI=vnni, VELTA_SDOT=vnni):
                 return velta.load(program.to_bytes()).run_native(
                     *xs, mode="fast", threads=threads
                 )
@@ -988,7 +1026,7 @@ const velta_backend velta_backend_init = {
             exp = p.run_numpy(x)
             np.testing.assert_array_equal(exp, 0.0)
             for vnni in ("2", "0"):
-                with patch.dict(os.environ, VELTA_VNNI=vnni):
+                with patch.dict(os.environ, VELTA_VNNI=vnni, VELTA_SDOT=vnni):
                     y = velta.load(p.to_bytes()).run_native(x, mode="fast", threads=2)
                 np.testing.assert_array_equal(y, 0.0)
 
@@ -1021,7 +1059,7 @@ const velta_backend velta_backend_init = {
             mi = mallinfo2()
             return mi.f7 + mi.f4  # uordblks + hblkhd
 
-        with patch.dict(os.environ, VELTA_VNNI="2"):
+        with patch.dict(os.environ, VELTA_VNNI="2", VELTA_SDOT="2"):
             native = _native._Program(p.to_bytes())
             ctx = _native._Context(native, 1, _native.MODES["fast"])
             y = np.empty((1, 1, 19), dtype="f4")
@@ -1107,7 +1145,7 @@ const velta_backend velta_backend_init = {
         noisy_vnni = list(a.copy() for a in expected)
         for idx in (1, 5, 6):
             noisy_vnni[idx] = noisy_vnni[idx] + np.float32(1e-3)
-        with patch.dict(os.environ, VELTA_VNNI="1"):
+        with patch.dict(os.environ, VELTA_VNNI="1", VELTA_SDOT="1"):
             check_outputs(
                 prog, expected, tuple(noisy_vnni), "selectivity ok", "fast", vnni=True
             )

@@ -91,8 +91,8 @@ static inline int thread_id(void) {
 
 // Pack rows [row0, row0 + rows) and depths [k0, k0 + kc) of a row-major matrix with row
 // length K as dst[k * width + j]. Rows past `rows` are zero up to width.
-static void pack_rows(const tensor *t, size_t row0, size_t rows, size_t width, size_t k0, size_t K,
-                      size_t kc, float *dst) {
+static inline void pack_rows(const tensor *t, size_t row0, size_t rows, size_t width, size_t k0,
+                             size_t K, size_t kc, float *dst) {
     size_t j = 0;
     for (; j + 4 <= rows; j += 4) {
         size_t base = (row0 + j) * K + k0, k = 0;
@@ -133,8 +133,8 @@ static void pack_rows(const tensor *t, size_t row0, size_t rows, size_t width, s
 
 // Pack columns [col0, col0 + cols) of rows [row0, row0 + kc) of a matrix with row length
 // ld as dst[k * 16 + j], zero past cols. Attention reads V this way.
-static void pack_cols(const tensor *t, size_t row0, size_t col0, size_t cols, size_t ld, size_t kc,
-                      float *dst) {
+static inline void pack_cols(const tensor *t, size_t row0, size_t col0, size_t cols, size_t ld,
+                             size_t kc, float *dst) {
     for (size_t k = 0; k < kc; k++, dst += 16) {
         size_t base = (row0 + k) * ld + col0, j = 0;
         for (; j + 4 <= cols; j += 4) vst1q_f32(dst + j, load4(t, base + j));
@@ -150,8 +150,8 @@ typedef struct {
 
 // Pack up to 4 output pixels [m0, m0 + mr) of channels from ic0 as im2col rows [k][4], with
 // k in (input channel, kernel row, kernel column) order. Padding reads +0 (rule 4).
-static void pack_im2col(const tensor *x, const window *g, size_t ic0, size_t m0, size_t mr,
-                        size_t k0, size_t kc, float *dst) {
+static inline void pack_im2col(const tensor *x, const window *g, size_t ic0, size_t m0, size_t mr,
+                               size_t k0, size_t kc, float *dst) {
     size_t top[4], left[4], plane = g->H * g->W;
     for (size_t r = 0; r < 4; r++) {
         size_t pix = m0 + (r < mr ? r : 0);
@@ -197,8 +197,8 @@ static void pack_im2col(const tensor *x, const window *g, size_t ic0, size_t m0,
 
 // Copy one channel plane into a zero- or -inf-filled buffer with `pt` rows and `pl` columns
 // of padding before it. Every window read by depthwise and pool stays inside the buffer.
-static void pad_plane(const tensor *x, size_t off, size_t H, size_t W, size_t pt, size_t pl,
-                      size_t hp, size_t wp, float fill, float *dst) {
+static inline void pad_plane(const tensor *x, size_t off, size_t H, size_t W, size_t pt, size_t pl,
+                             size_t hp, size_t wp, float fill, float *dst) {
     float32x4_t f = vdupq_n_f32(fill);
     for (size_t i = 0; i < hp; i++) {
         float *d = dst + i * wp;

@@ -1066,6 +1066,11 @@ static const char *binary(const kernel_call *c) {
 }
 #endif
 
+#ifdef VELTA_ARM64_FAST
+const char *velta_arm64_fast_linear(const kernel_call *c) { return linear(c); }
+const char *velta_arm64_fast_conv(const kernel_call *c) { return conv(c); }
+#endif
+
 void REGISTER(velta_kernels *out, velta_arithmetic arithmetic) {
     (void)arithmetic;
     out->run[LINEAR] = linear;

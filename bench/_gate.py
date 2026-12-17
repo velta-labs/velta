@@ -132,8 +132,11 @@ def cpu_features():
 
 
 def vnni_active(target):
-    """Whether target runs the AVX-VNNI fast backend on this CPU."""
-    return target == "velta._native:run_fast" and "AVX-VNNI" in cpu_features()
+    """Whether target runs a dynamic-INT8 fast backend (AVX-VNNI or ARM64 DotProd)."""
+    if target != "velta._native:run_fast":
+        return False
+    feats = cpu_features()
+    return "AVX-VNNI" in feats or "DotProd" in feats
 
 
 def _step_uses_vnni(step, *, force=False):
@@ -168,39 +171,82 @@ def _step_uses_vnni(step, *, force=False):
     return k >= 32 and y_count * k >= 32768
 
 
+def _step_uses_sdot(step, *, force=False):
+    """Mirror kernels/arm64/fast_sdot.c dispatch criteria for Q8 and Q4 steps."""
+    op = step.op
+    if not isinstance(op, ops.Projection) or not isinstance(
+        op.weight, (ops.QInt8, ops.QInt4)
+    ):
+        return False
+    y_count = math.prod(step.output_shape)
+    if not y_count:
+        return False
+    if op.stride is None:
+        n, k = op.weight.shape
+        m = y_count // n
+        if not k:
+            return False
+        if force:
+            return True
+        if m == 1:
+            return k >= 64 and n * k >= 16384
+        return k >= 64 and m * n * k >= 16384
+    c_in = step.input_shape[1]
+    c_out, c_in_g, kh, kw = op.weight.shape
+    if op.groups == c_in and c_in == c_out:
+        return False
+    if (kh, kw) == (1, 1) and op.stride == (1, 1) and op.padding == (0, 0, 0, 0):
+        return False
+    k = c_in_g * kh * kw
+    if not k:
+        return False
+    if force:
+        return True
+    return k >= 64 and y_count * k >= 32768
+
+
 def vnni_outputs(program, *, force=None):
-    """Return a bool per program output indicating whether it depends on a VNNI kernel."""
-    if program.arithmetic != "bf16-int8":
-        return (False,) * len(program._outputs)
-    if force is None:
-        force = os.getenv("VELTA_VNNI") in ("2", "force")
+    """Return a bool per program output depending on a dynamic-INT8 fast kernel."""
+    feats = cpu_features()
+    is_sdot = "DotProd" in feats
+    if is_sdot:
+        if program.arithmetic not in ("bf16-int8", "bf16-int4"):
+            return (False,) * len(program._outputs)
+        if force is None:
+            force = os.getenv("VELTA_SDOT") in ("2", "force")
+        pred = _step_uses_sdot
+    else:
+        if program.arithmetic != "bf16-int8":
+            return (False,) * len(program._outputs)
+        if force is None:
+            force = os.getenv("VELTA_VNNI") in ("2", "force")
+        pred = _step_uses_vnni
     n = len(program._inputs)
     tainted = [False] * (n + len(program._plan))
     for y, step in enumerate(program._plan, n):
-        tainted[y] = _step_uses_vnni(step, force=force) or any(
-            tainted[i] for i in step.inputs
-        )
+        tainted[y] = pred(step, force=force) or any(tainted[i] for i in step.inputs)
     return tuple(tainted[i] for i in program._outputs)
 
 
 def check_outputs(program, expected, actual, label, mode="exact", *, vnni=False):
-    """Verify program outputs, relaxing only those that actually depend on VNNI steps."""
+    """Verify program outputs, relaxing only those that actually depend on VNNI/sdot steps."""
     uses = (
         vnni_outputs(program)
         if vnni and mode == "fast"
         else (False,) * len(program._outputs)
     )
+    elem_tol = 8e-2 if program.arithmetic == "bf16-int4" else 5e-2
     if isinstance(expected, tuple):
         if not isinstance(actual, tuple) or len(actual) != len(expected):
             raise AssertionError(f"{label} expected {len(expected)} outputs")
         for i, (a, b, is_vnni) in enumerate(zip(expected, actual, uses, strict=True)):
             item_label = f"{label} output {i}"
             if is_vnni:
-                check_vnni(a, b, item_label)
+                check_vnni(a, b, item_label, elem_rms_tol=elem_tol)
             else:
                 check(a, b, item_label, mode)
         return
     if uses[0]:
-        check_vnni(expected, actual, label)
+        check_vnni(expected, actual, label, elem_rms_tol=elem_tol)
     else:
         check(expected, actual, label, mode)

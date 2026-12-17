@@ -12,6 +12,12 @@
 #ifndef HWCAP_ASIMD
 #define HWCAP_ASIMD (1 << 1)
 #endif
+#ifndef HWCAP_ASIMDDP
+#define HWCAP_ASIMDDP (1 << 20)
+#endif
+#elif defined(__APPLE__)
+#include <sys/types.h>
+#include <sys/sysctl.h>
 #endif
 #endif
 
@@ -48,6 +54,28 @@ static bool vnni_enabled(void) {
 }
 #endif
 
+#if defined(VELTA_HAVE_ARM64_KERNELS) && defined(__aarch64__) && defined(VELTA_HAVE_ARM64_SDOT)
+static bool has_arm64_dotprod(void) {
+#ifdef __linux__
+    return (getauxval(AT_HWCAP) & HWCAP_ASIMDDP) != 0;
+#elif defined(__APPLE__)
+    int val = 0;
+    size_t len = sizeof(val);
+    if (sysctlbyname("hw.optional.arm.FEAT_DotProd", &val, &len, NULL, 0) == 0 && val != 0)
+        return true;
+    return false;
+#else
+    return false;
+#endif
+}
+
+static bool sdot_enabled(void) {
+    const char *env = getenv("VELTA_SDOT");
+    if (env && env[0] == '0' && env[1] == '\0') return false;
+    return has_arm64_dotprod();
+}
+#endif
+
 const char *velta_cpu_features(void) {
     if (!optimized()) return "portable reference";
 #if defined(VELTA_HAVE_X86_KERNELS) && defined(__x86_64__)
@@ -59,8 +87,13 @@ const char *velta_cpu_features(void) {
 #endif
     if (fma) return sha ? "x86 AVX2/FMA/SHA-NI" : "x86 AVX2/FMA";
     return sha ? "x86 AVX2/SHA-NI" : "x86 AVX2";
-#else
+#elif defined(VELTA_HAVE_ARM64_KERNELS) && defined(__aarch64__)
+#ifdef VELTA_HAVE_ARM64_SDOT
+    if (sdot_enabled()) return "ARM64 NEON/DotProd";
+#endif
     return "ARM64 NEON";
+#else
+    return "portable reference";
 #endif
 }
 
@@ -79,7 +112,12 @@ void velta_select_kernels(velta_kernels *out, velta_arithmetic arithmetic, velta
     }
 #elif defined(VELTA_HAVE_ARM64_KERNELS) && defined(__aarch64__)
     velta_arm64_register_exact(out, arithmetic);
-    if (mode == VELTA_MODE_FAST) velta_arm64_register_fast(out, arithmetic);
+    if (mode == VELTA_MODE_FAST) {
+        velta_arm64_register_fast(out, arithmetic);
+#ifdef VELTA_HAVE_ARM64_SDOT
+        if (sdot_enabled()) velta_arm64_register_fast_sdot(out, arithmetic);
+#endif
+    }
 #else
     (void)arithmetic;
     (void)mode;

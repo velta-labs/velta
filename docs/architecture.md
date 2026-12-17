@@ -10,7 +10,7 @@ flowchart LR
     B --> C[".velta file<br/>JSON header + weights<br/>+ SHA-256, mapped with mmap"]
     C --> D["runtime/<br/>C11 loader, planner,<br/>scratch arena"]
     C --> E["velta/_cpu.py<br/>NumPy reference"]
-    D --> F["CPU kernels<br/>x86 AVX2, FMA, AVX-VNNI<br/>ARM64 NEON"]
+    D --> F["CPU kernels<br/>x86 AVX2, FMA, AVX-VNNI<br/>ARM64 NEON, DotProd"]
     D --> G["GPU plugins<br/>NVIDIA CUDA · Apple Metal"]
     E -. "tolerance checks" .- G
     E -. "bit-exact checks<br/>bench/fuzz.py" .- F
@@ -69,7 +69,7 @@ Both Python and C loaders validate the SHA-256 digest, JSON syntax (unique keys,
 Both CPU and GPU backends execute the same `.velta` file in either mode, chosen at context creation rather than compile time. The NumPy reference implements `exact` only.
 
 - **`exact`** enforces the [BF16/INT8 contract](arithmetic.md) or [draft BF16/INT4 rules](arithmetic-int4.md): fixed ascending reduction order, separate multiply and add (no FMA), canonical quiet NaN (`0x7FC0`), and gradual underflow. Outputs match bit for bit across NumPy, x86, ARM64, CUDA, and Metal.
-- **`fast`** permits FMA, reordered sums, dynamic AVX-VNNI quantization, CUDA Tensor Cores, and Metal SIMD-group matrices. Outputs are gated by [tolerance checks](../bench/README.md) and closed-loop task success.
+- **`fast`** permits FMA, reordered sums, dynamic AVX-VNNI / ARM64 DotProd quantization, CUDA Tensor Cores, and Metal SIMD-group matrices. Outputs are gated by [tolerance checks](../bench/README.md) and closed-loop task success.
 
 Float32 programs do not guarantee bit-identical results across runtimes because summation order depends on BLAS and vectorization.
 

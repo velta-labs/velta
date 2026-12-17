@@ -52,8 +52,8 @@ FAST_ARCH := -mavx2 -mfma
 HAVE_AVXVNNI := $(shell $(CC) -mavxvnni -x c -c /dev/null -o /dev/null 2>/dev/null && echo 1)
 ifeq ($(HAVE_AVXVNNI),1)
 ifneq ($(wildcard $(KERNEL_DIR)/fast_vnni.c),)
-VNNI_NAME := fast_vnni
-VNNI_ARCH := -mavx2 -mfma -mavxvnni
+EXTRA_FAST_NAME := fast_vnni
+EXTRA_FAST_ARCH := -mavx2 -mfma -mavxvnni
 KERNEL_DEFS += -DVELTA_HAVE_X86_VNNI
 endif
 endif
@@ -64,18 +64,26 @@ EXACT := exact_neon
 FAST_NAME := fast_neon
 EXACT_ARCH := -march=armv8-a+simd
 FAST_ARCH := -march=armv8-a+simd
+HAVE_DOTPROD := $(shell $(CC) -march=armv8.2-a+dotprod -x c -c /dev/null -o /dev/null 2>/dev/null && echo 1)
+ifeq ($(HAVE_DOTPROD),1)
+ifneq ($(wildcard $(KERNEL_DIR)/fast_sdot.c),)
+EXTRA_FAST_NAME := fast_sdot
+EXTRA_FAST_ARCH := -march=armv8.2-a+dotprod
+KERNEL_DEFS += -DVELTA_HAVE_ARM64_SDOT
+endif
+endif
 endif
 # Source distributions without kernels/ build the portable runtime.
 ifeq ($(wildcard $(KERNEL_DIR)/$(EXACT).c),)
 KERNEL_DEFS :=
-VNNI_NAME :=
+EXTRA_FAST_NAME :=
 else
 KERNEL_SRCS := $(wildcard $(KERNEL_DIR)/*.c $(KERNEL_DIR)/*.h $(KERNEL_DIR)/*.inc)
 KERNEL_OBJS := $(EXACT).o $(FAST_NAME).o
 KERNEL_ASAN_OBJS := $(EXACT)_asan.o $(FAST_NAME)_asan.o
-ifneq ($(VNNI_NAME),)
-KERNEL_OBJS += $(VNNI_NAME).o
-KERNEL_ASAN_OBJS += $(VNNI_NAME)_asan.o
+ifneq ($(EXTRA_FAST_NAME),)
+KERNEL_OBJS += $(EXTRA_FAST_NAME).o
+KERNEL_ASAN_OBJS += $(EXTRA_FAST_NAME)_asan.o
 endif
 endif
 
@@ -94,12 +102,12 @@ $(EXACT)_asan.o: $(KERNEL_DIR)/$(EXACT).c $(KERNEL_SRCS) $(HEADERS) Makefile
 
 $(FAST_NAME)_asan.o: $(KERNEL_DIR)/$(FAST_NAME).c $(KERNEL_SRCS) $(HEADERS) Makefile
 	$(CC) $(ASAN) $(FAST) $(FAST_ARCH) -c $< -o $@
-ifneq ($(VNNI_NAME),)
-$(VNNI_NAME).o: $(KERNEL_DIR)/$(VNNI_NAME).c $(KERNEL_SRCS) $(HEADERS) Makefile
-	$(CC) $(CFLAGS) $(FAST) $(OPENMP) -fPIC $(VNNI_ARCH) -c $< -o $@
+ifneq ($(EXTRA_FAST_NAME),)
+$(EXTRA_FAST_NAME).o: $(KERNEL_DIR)/$(EXTRA_FAST_NAME).c $(KERNEL_SRCS) $(HEADERS) Makefile
+	$(CC) $(CFLAGS) $(FAST) $(OPENMP) -fPIC $(EXTRA_FAST_ARCH) -c $< -o $@
 
-$(VNNI_NAME)_asan.o: $(KERNEL_DIR)/$(VNNI_NAME).c $(KERNEL_SRCS) $(HEADERS) Makefile
-	$(CC) $(ASAN) $(FAST) $(VNNI_ARCH) -c $< -o $@
+$(EXTRA_FAST_NAME)_asan.o: $(KERNEL_DIR)/$(EXTRA_FAST_NAME).c $(KERNEL_SRCS) $(HEADERS) Makefile
+	$(CC) $(ASAN) $(FAST) $(EXTRA_FAST_ARCH) -c $< -o $@
 endif
 endif
 
