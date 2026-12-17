@@ -10,7 +10,6 @@ import numpy as np
 import torch
 from torch import nn
 
-
 # Normalization modes that map stats (lo, hi) to [-1, 1].
 RANGES = {"MIN_MAX": ("min", "max"), "QUANTILES": ("q01", "q99")}
 RANGES["QUANTILE10"] = ("q10", "q90")

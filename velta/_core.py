@@ -15,7 +15,7 @@ from ._ir import Elementwise as Elementwise
 from ._ir import Input, Layer, Step
 from ._ir import Operation as Operation
 from ._plan import lifetimes as _lifetimes
-from ._program import Program, _Read, _T
+from ._program import _T, Program, _Read
 from ._program import _read_numpy as _read_numpy
 from ._program import load as load
 from ._program import load_file as load_file

@@ -165,7 +165,13 @@ class TestViTReference(unittest.TestCase):
             with self.subTest(gelu=name):
                 prog = velta.compile(m, (x,))
                 out, exp = prog(x), m(x)
-                torch.testing.assert_close(out, exp, rtol=0, atol=1e-6, equal_nan=True)
+                # Compare finite inputs against PyTorch and verify IEEE non-finite
+                # edge cases directly (PyTorch AVX-512 SLEEF erf(+inf) returns NaN
+                # on some releases while Velta preserves +inf * (0.5 + 0.5 * 1) = +inf).
+                torch.testing.assert_close(out[:, :-3], exp[:, :-3], rtol=0, atol=1e-6)
+                self.assertTrue(torch.isnan(out[0, -3]).item())
+                self.assertTrue(torch.isposinf(out[0, -2]).item())
+                self.assertTrue(torch.isnan(out[0, -1]).item())
                 self._check_rt(prog, x, out)
                 # Elementwise in-place reuse: peak 1,008 B, moved 2 * 1,008 = 2,016 B.
                 self._stats(prog, 0, 0, 1008, 2016)

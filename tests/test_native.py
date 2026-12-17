@@ -1,26 +1,27 @@
 """Conformance of the standalone C executor, including NumPy-only installs."""
 
 import ctypes as ct
-from hashlib import sha256
 import mmap
 import os
-from pathlib import Path
 import shutil
 import stat
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
 import weakref
+from hashlib import sha256
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 import numpy as np
 
+import velta
 from bench._gate import build, check, check_outputs, check_vnni, vnni_outputs
 from bench.fuzz import cases
 from tests.test_program import HEADER, PARAMS, checked
-import velta
-from velta import _bf16, _format, _layers as ops, _native
+from velta import _bf16, _format, _native
+from velta import _layers as ops
 
 
 def standalone(program, *inputs, mode="exact", threads=2):
@@ -986,9 +987,10 @@ const velta_backend velta_backend_init = {
             p = build("bf16-int8", (x,), [(ops.Projection(w, None), (0,))])
             exp = p.run_numpy(x)
             np.testing.assert_array_equal(exp, 0.0)
-            with patch.dict(os.environ, VELTA_VNNI="2"):
-                y = velta.load(p.to_bytes()).run_native(x, mode="fast", threads=2)
-            np.testing.assert_array_equal(y, 0.0)
+            for vnni in ("2", "0"):
+                with patch.dict(os.environ, VELTA_VNNI=vnni):
+                    y = velta.load(p.to_bytes()).run_native(x, mode="fast", threads=2)
+                np.testing.assert_array_equal(y, 0.0)
 
     def test_vnni_m1_late_nan_no_alloc(self):
         # Defect #3: M=1, N=19, K=4161 finite -> finite -> NaN must not allocate

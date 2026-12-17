@@ -61,8 +61,9 @@ class TestExport(unittest.TestCase):
 
     def act(self):
         from torch import nn
-        from velta.lerobot._act import save_sample
+
         from tests.test_act import sample_small
+        from velta.lerobot._act import save_sample
 
         # Exercise real GPTQ without allocating ResNet's 4608 x 4608 Grams.
         def backbone(**kwargs):
@@ -286,11 +287,12 @@ class TestExport(unittest.TestCase):
 
     def test_smolvla(self):
         import torch
-        from velta.lerobot import _smolvla as smolvla
         from lerobot.policies.smolvla.modeling_smolvla import (
-            SmolVLAPolicy,
             SmolVLAConfig,
+            SmolVLAPolicy,
         )
+
+        from velta.lerobot import _smolvla as smolvla
 
         features = {
             f"observation.images.{k}": {"type": "VISUAL", "shape": [3, 256, 256]}

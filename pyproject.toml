@@ -46,3 +46,9 @@ Models = "https://huggingface.co/velta-labs"
 [tool.hatch.build.targets.wheel]
 # Only the velta package ships. examples/ stays in the source checkout.
 only-include = ["velta"]
+
+[tool.ruff]
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP"]

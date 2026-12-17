@@ -245,12 +245,16 @@ Deploy exported policies with NumPy and Velta alone via `velta.lerobot.VeltaPoli
 ```python
 from velta.lerobot import VeltaPolicy
 
-policy = VeltaPolicy("act.velta")  # accepts device=, mode=, threads=, backend=, n_action_steps=
+policy = VeltaPolicy(
+    "act.velta"
+)  # accepts device=, mode=, threads=, backend=, n_action_steps=
 policy.reset()
-action = policy.select_action({
-    "observation.images.top": frame,
-    "observation.state": state,
-})
+action = policy.select_action(
+    {
+        "observation.images.top": frame,
+        "observation.state": state,
+    }
+)
 ```
 
 `select_action` accepts a dict of named observations (ignoring extra keys like `"task"`) or a positional sequence, returns one `(1, A)` action per call, and re-runs inference every `n_action_steps` ticks (from metadata, defaulting to the full chunk). `predict_action_chunk(obs)` returns `(1, chunk_size, A)` without touching the queue. Time the drop-in loop with `python -m examples.lerobot_dropin act.velta --steps 20`.

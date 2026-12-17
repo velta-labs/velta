@@ -14,6 +14,7 @@ import velta
 class TestACT(unittest.TestCase):
     def test_chunk(self):
         import torch
+
         from velta.lerobot._act import Inference, load, sample
 
         with torch.random.fork_rng(devices=[]), torch.no_grad():
@@ -44,9 +45,10 @@ class TestACT(unittest.TestCase):
 
     def test_whole_policy(self):
         import torch
-        from velta.lerobot._act import load, reference, save_sample, whole_policy
+
         from tests.test_native import standalone
         from velta import _native
+        from velta.lerobot._act import load, reference, save_sample, whole_policy
 
         with torch.random.fork_rng(devices=[]), torch.no_grad():
             torch.manual_seed(0)
@@ -71,6 +73,7 @@ class TestACT(unittest.TestCase):
 
     def _camera_models(self):
         import torch
+
         from velta.lerobot._act import load, reference, save_sample, whole_policy
 
         def build(**kwargs):
@@ -93,6 +96,7 @@ class TestACT(unittest.TestCase):
 
     def test_two_cameras(self):
         import torch
+
         from tests.test_native import standalone
         from velta import _native
 
@@ -129,6 +133,7 @@ class TestACT(unittest.TestCase):
         import json
 
         import torch
+
         from velta.lerobot._act import input_keys, save_sample, whole_policy
 
         with torch.random.fork_rng(devices=[]):

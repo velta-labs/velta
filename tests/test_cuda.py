@@ -1,24 +1,25 @@
 """The optional plugin must leave CPU-only installations usable."""
 
+import os
+import shutil
+import subprocess
+import unittest
 from contextlib import redirect_stdout
 from hashlib import sha256
 from io import StringIO
-import os
 from pathlib import Path
-import shutil
-import subprocess
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 
 import numpy as np
 
+import velta
 from bench import fuzz
 from bench._gate import build, check
 from tests.test_program import HEADER, PARAMS, checked
-import velta
+from velta import _layers as ops
+from velta import _native
 from velta.__main__ import main
-from velta import _layers as ops, _native
 
 MODEL = checked(HEADER + PARAMS)
 X = np.array([[1, 2, 4]], "f4")

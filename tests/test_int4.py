@@ -1,10 +1,10 @@
 """Mixed storage, group arithmetic and calibration for bf16-int4."""
 
 import os
+import unittest
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 from unittest.mock import patch
 
 import numpy as np
@@ -13,7 +13,8 @@ import velta
 from bench._gate import build, check
 from tests.test_dag import saved
 from tests.test_program import checked
-from velta import _bf16, _core, _layers as ops, _native
+from velta import _bf16, _core, _native
+from velta import _layers as ops
 
 MODE = "bf16-int4"
 

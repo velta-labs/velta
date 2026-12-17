@@ -799,6 +799,20 @@ static inline void gemm_mr16_packed(size_t mr, size_t kc, const float * restrict
 // LINEAR M=1 (Exact = ascending-k 32-col GEMV, Fast = zero-transpose 4-row FMA)
 // ---------------------------------------------------------------------------
 
+#ifdef VELTA_X86_FAST
+static inline float x86_dot_q8_ordered(const float *xf, const int8_t *wr, size_t K) {
+    float sum = 0.0f;
+    for (size_t k = 0; k < K; k++) sum += xf[k] * (float)wr[k];
+    return sum;
+}
+
+static inline float x86_dot_f32_ordered(const float *xf, const float *wr, size_t K) {
+    float sum = 0.0f;
+    for (size_t k = 0; k < K; k++) sum += xf[k] * wr[k];
+    return sum;
+}
+#endif
+
 static const char *x86_linear_m1(const kernel_call *c, const float *xf, size_t K, size_t N) {
     const step *s = c->s;
     const tensor *w = &s->weight;
@@ -858,8 +872,10 @@ static const char *x86_linear_m1(const kernel_call *c, const float *xf, size_t K
                     s3 += xv * (float)w3[k];
                 }
                 float out4[4] = {s0, s1, s2, s3};
+                const int8_t *w4[4] = {w0, w1, w2, w3};
                 for (size_t r = 0; r < 4; r++) {
                     float v = out4[r];
+                    if (__builtin_expect(!isfinite(v), 0)) v = x86_dot_q8_ordered(xf, w4[r], K);
                     if (scale) v *= scale[n0 + r];
                     if (bias) v += bias[n0 + r];
                     velta_writef(y, n0 + r, v);
@@ -891,8 +907,10 @@ static const char *x86_linear_m1(const kernel_call *c, const float *xf, size_t K
                     s3 += xv * w3[k];
                 }
                 float out4[4] = {s0, s1, s2, s3};
+                const float *w4[4] = {w0, w1, w2, w3};
                 for (size_t r = 0; r < 4; r++) {
                     float v = out4[r];
+                    if (__builtin_expect(!isfinite(v), 0)) v = x86_dot_f32_ordered(xf, w4[r], K);
                     if (scale) v *= scale[n0 + r];
                     if (bias) v += bias[n0 + r];
                     velta_writef(y, n0 + r, v);
@@ -913,12 +931,14 @@ static const char *x86_linear_m1(const kernel_call *c, const float *xf, size_t K
                     }
                     sum = hsum256_ps(acc);
                     for (; k < K; k++) sum += xf[k] * (float)wr[k];
+                    if (__builtin_expect(!isfinite(sum), 0)) sum = x86_dot_q8_ordered(xf, wr, K);
                 } else {
                     const float *wr = (const float *)w->data + (n0 + r) * K;
                     for (; k + 8 <= K; k += 8)
                         acc = _mm256_fmadd_ps(_mm256_loadu_ps(xf + k), _mm256_loadu_ps(wr + k), acc);
                     sum = hsum256_ps(acc);
                     for (; k < K; k++) sum += xf[k] * wr[k];
+                    if (__builtin_expect(!isfinite(sum), 0)) sum = x86_dot_f32_ordered(xf, wr, K);
                 }
                 if (scale) sum *= scale[n0 + r];
                 if (bias) sum += bias[n0 + r];

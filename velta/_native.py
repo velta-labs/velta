@@ -2,11 +2,11 @@
 
 import ctypes as ct
 import os
+import subprocess
+import sys
 from functools import cache
 from importlib.util import find_spec
 from pathlib import Path
-import subprocess
-import sys
 from threading import Lock
 from weakref import WeakKeyDictionary, finalize
 

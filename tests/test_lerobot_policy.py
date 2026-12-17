@@ -148,7 +148,8 @@ class TestVeltaPolicy(unittest.TestCase):
         np.testing.assert_array_equal(policy.select_action(self.state), self.state)
 
     def test_duplicate_names_and_tuple_output(self):
-        from velta import _core, _layers as ops
+        from velta import _core
+        from velta import _layers as ops
 
         # Single-element tuple output is unwrapped cleanly.
         p = _core.build(

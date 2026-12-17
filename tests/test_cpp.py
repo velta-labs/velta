@@ -1,10 +1,10 @@
 """Run the C++ control loop with a model built using only NumPy."""
 
-from pathlib import Path
 import shutil
 import subprocess
-from tempfile import TemporaryDirectory
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 

@@ -1,17 +1,17 @@
 """Exercise the LeRobot-style loop on serialized policies built with NumPy."""
 
+import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 
 import numpy as np
 
 from bench._gate import build
 from examples.lerobot_dropin import main
-from velta.lerobot import VeltaPolicy
 from velta import _layers as ops
+from velta.lerobot import VeltaPolicy
 
 
 class TestDropin(unittest.TestCase):

@@ -1,13 +1,13 @@
 """The correctness and speed gates must work in a NumPy-only environment."""
 
-from contextlib import redirect_stdout
-from io import StringIO
 import json
-from pathlib import Path
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import unittest
+from contextlib import redirect_stdout
+from io import StringIO
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
 import numpy as np

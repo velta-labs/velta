@@ -1,26 +1,27 @@
 """The Metal plugin matches the CPU runtime and leaves CPU-only installations usable."""
 
-from contextlib import redirect_stdout
-from hashlib import sha256
-from io import StringIO
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+import unittest
+from contextlib import redirect_stdout
+from hashlib import sha256
+from io import StringIO
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Thread
-import unittest
 from unittest.mock import patch
 
 import numpy as np
 
+import velta
 from bench import fuzz
 from bench._gate import build, check
 from tests.test_program import HEADER, PARAMS, checked
-import velta
+from velta import _bf16, _native
+from velta import _layers as ops
 from velta.__main__ import main
-from velta import _bf16, _layers as ops, _native
 
 MODEL = checked(HEADER + PARAMS)
 X = np.array([[1, 2, 4]], "f4")

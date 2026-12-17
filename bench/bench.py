@@ -3,10 +3,10 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import resource
 import subprocess
 import sys
+from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import perf_counter_ns
 

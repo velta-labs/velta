@@ -99,10 +99,12 @@ from velta.lerobot import VeltaPolicy
 
 policy = VeltaPolicy("act.velta")
 policy.reset()
-action = policy.select_action({
-    "observation.images.top": frame,
-    "observation.state": state,
-})
+action = policy.select_action(
+    {
+        "observation.images.top": frame,
+        "observation.state": state,
+    }
+)
 ```
 
 ### Embed in C or C++

@@ -1,14 +1,15 @@
 """Shared program construction and output checks."""
 
 import ctypes as ct
-from importlib import import_module
 import math
 import os
 import platform
+from importlib import import_module
 
 import numpy as np
 
-from velta import _core, _layers as ops
+from velta import _core
+from velta import _layers as ops
 
 
 def build(arithmetic, xs, nodes, output=None, *, frozen=False):

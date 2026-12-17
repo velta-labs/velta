@@ -836,6 +836,18 @@ kernel void k_gemm_64(constant GemmArgs &a [[buffer(0)]], uint3 group [[threadgr
 // 4 SIMD groups per threadgroup (128 threads), 1 output channel per SIMD group.
 // All 32 lanes split K with vectorized char4 / uchar / float4 loads + simd_sum.
 
+static inline float4 gemv_load_x4(constant GemmArgs &a, bool x_vec, uint m, uint k) {
+    if (x_vec) {
+        if (a.xtype == T_BF16) {
+            ushort4 u = ((const device ushort4 *)a.x)[(m * a.K + k) >> 2];
+            return float4(decode(u.x), decode(u.y), decode(u.z), decode(u.w));
+        }
+        return ((const device float4 *)a.x)[(m * a.K + k) >> 2];
+    }
+    return float4(readf(a.x, a.xtype, m * a.K + k), readf(a.x, a.xtype, m * a.K + k + 1u),
+                  readf(a.x, a.xtype, m * a.K + k + 2u), readf(a.x, a.xtype, m * a.K + k + 3u));
+}
+
 kernel void k_gemv(constant GemmArgs &a [[buffer(0)]], uint3 group [[threadgroup_position_in_grid]],
                    uint sg [[simdgroup_index_in_threadgroup]],
                    uint lane [[thread_index_in_simdgroup]]) {
@@ -882,23 +894,10 @@ kernel void k_gemv(constant GemmArgs &a [[buffer(0)]], uint3 group [[threadgroup
         for (uint k4 = lane; k4 < k4n; k4 += 32u) {
             float4 wf = float4(wrow[k4]);
             uint k = k4 << 2;
-            auto load4 = [&](uint m) -> float4 {
-                if (x_vec) {
-                    if (a.xtype == T_BF16) {
-                        ushort4 u = ((const device ushort4 *)a.x)[(m * a.K + k) >> 2];
-                        return float4(decode(u.x), decode(u.y), decode(u.z), decode(u.w));
-                    }
-                    return ((const device float4 *)a.x)[(m * a.K + k) >> 2];
-                }
-                return float4(readf(a.x, a.xtype, m * a.K + k),
-                              readf(a.x, a.xtype, m * a.K + k + 1u),
-                              readf(a.x, a.xtype, m * a.K + k + 2u),
-                              readf(a.x, a.xtype, m * a.K + k + 3u));
-            };
-            acc0 += dot(load4(0u), wf);
-            if (M > 1u) acc1 += dot(load4(1u), wf);
-            if (M > 2u) acc2 += dot(load4(2u), wf);
-            if (M > 3u) acc3 += dot(load4(3u), wf);
+            acc0 += dot(gemv_load_x4(a, x_vec, 0u, k), wf);
+            if (M > 1u) acc1 += dot(gemv_load_x4(a, x_vec, 1u, k), wf);
+            if (M > 2u) acc2 += dot(gemv_load_x4(a, x_vec, 2u, k), wf);
+            if (M > 3u) acc3 += dot(gemv_load_x4(a, x_vec, 3u, k), wf);
         }
         acc0 = simd_sum(acc0);
         if (M > 1u) acc1 = simd_sum(acc1);
@@ -910,17 +909,10 @@ kernel void k_gemv(constant GemmArgs &a [[buffer(0)]], uint3 group [[threadgroup
         for (uint k4 = lane; k4 < k4n; k4 += 32u) {
             float4 wf = wrow[k4];
             uint k = k4 << 2;
-            auto load4 = [&](uint m) -> float4 {
-                if (x_vec && a.xtype == T_F32) return ((const device float4 *)a.x)[(m * a.K + k) >> 2];
-                return float4(readf(a.x, a.xtype, m * a.K + k),
-                              readf(a.x, a.xtype, m * a.K + k + 1u),
-                              readf(a.x, a.xtype, m * a.K + k + 2u),
-                              readf(a.x, a.xtype, m * a.K + k + 3u));
-            };
-            acc0 += dot(load4(0u), wf);
-            if (M > 1u) acc1 += dot(load4(1u), wf);
-            if (M > 2u) acc2 += dot(load4(2u), wf);
-            if (M > 3u) acc3 += dot(load4(3u), wf);
+            acc0 += dot(gemv_load_x4(a, x_vec, 0u, k), wf);
+            if (M > 1u) acc1 += dot(gemv_load_x4(a, x_vec, 1u, k), wf);
+            if (M > 2u) acc2 += dot(gemv_load_x4(a, x_vec, 2u, k), wf);
+            if (M > 3u) acc3 += dot(gemv_load_x4(a, x_vec, 3u, k), wf);
         }
         acc0 = simd_sum(acc0);
         if (M > 1u) acc1 = simd_sum(acc1);

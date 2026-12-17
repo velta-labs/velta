@@ -1,8 +1,8 @@
 """Compatibility checks for consumers of the Python planner and reference."""
 
+import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import unittest
 
 import numpy as np
 

@@ -1,10 +1,11 @@
 """Independent scalar reference and exhaustive tests for arithmetic='bf16-int8'."""
 
-from decimal import Decimal, ROUND_HALF_EVEN as RHE, localcontext
-from functools import lru_cache, reduce
-from importlib.util import find_spec
 import math
 import unittest
+from decimal import ROUND_HALF_EVEN as RHE
+from decimal import Decimal, localcontext
+from functools import lru_cache, reduce
+from importlib.util import find_spec
 
 import numpy as np
 

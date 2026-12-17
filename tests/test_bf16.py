@@ -1,8 +1,8 @@
 """Rounding boundaries, adversarial sums and whole-program invariants."""
 
-from hashlib import sha256
 import struct
 import unittest
+from hashlib import sha256
 from importlib.util import find_spec
 from unittest.mock import patch
 
@@ -423,6 +423,7 @@ class TestDecoder(unittest.TestCase):
             self.assertEqual(actual.tobytes(), ref.tobytes())
         if find_spec("tinygrad"):
             from tinygrad import Tensor
+
             from examples.decoder_tinygrad import Decoder
 
             inputs = tuple(Tensor(x, device="CPU") for x in arrays)

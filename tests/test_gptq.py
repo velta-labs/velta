@@ -2,8 +2,8 @@
 
 import hashlib
 import unittest
-from unittest.mock import patch
 from importlib.util import find_spec
+from unittest.mock import patch
 
 import numpy as np
 
@@ -90,7 +90,8 @@ class TestGPTQ(unittest.TestCase):
 
     @unittest.skipUnless(find_spec("tinygrad"), "Install the tinygrad extra")
     def test_frontends(self):
-        from tinygrad import Tensor, nn as tiny
+        from tinygrad import Tensor
+        from tinygrad import nn as tiny
 
         # Opposite weight layouts can select different BLAS reduction orders.
         w = np.array([[2**24, 1, -(2**24), 0]] * 2 + [[1, 0, 0, 0]] * 6, "f")

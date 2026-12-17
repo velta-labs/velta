@@ -22,6 +22,7 @@ class TestPi0(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import torch
+
         from velta.lerobot import _pi0 as pi0
 
         cls.tmp = TemporaryDirectory()
@@ -43,6 +44,7 @@ class TestPi0(unittest.TestCase):
     @classmethod
     def tokens(cls, kind, text, length=48):
         import torch
+
         from velta.lerobot import _pi0 as pi0
 
         ids = pi0.tokenize(cls.checkpoints[kind], text, local_files_only=True)
@@ -54,6 +56,7 @@ class TestPi0(unittest.TestCase):
     def case(cls, kind, *, task=None, tokens=None, **options):
         """(policy, inputs, LeRobot float32 actions) on frames, state and noise."""
         import torch
+
         from velta.lerobot import _pi0 as pi0
 
         checkpoint = cls.checkpoints[kind]

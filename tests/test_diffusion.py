@@ -19,6 +19,7 @@ class TestDiffusion(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         import torch
+
         from velta.lerobot import _diffusion as diffusion
 
         cls.tmp = TemporaryDirectory()
@@ -98,6 +99,7 @@ class TestDiffusion(unittest.TestCase):
 
     def test_fixed_noise_and_ddim(self):
         import torch
+
         from velta.lerobot import _diffusion as diffusion
 
         for options in ({}, {"noise_scheduler_type": "DDIM", "num_inference_steps": 4}):

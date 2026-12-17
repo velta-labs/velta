@@ -2,9 +2,9 @@
 
 import torch
 from lerobot.configs.types import FeatureType, PolicyFeature
-from lerobot.utils.constants import OBS_ENV_STATE
 from lerobot.policies.act.configuration_act import ACTConfig
 from lerobot.policies.act.modeling_act import ACTPolicy
+from lerobot.utils.constants import OBS_ENV_STATE
 from torch import nn
 
 from . import _processors as lerobot_utils

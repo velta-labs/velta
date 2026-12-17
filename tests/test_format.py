@@ -15,7 +15,8 @@ import numpy as np
 import velta
 from bench.fuzz import cases
 from tests.test_program import HEADER, PARAMS, checked
-from velta import _core, _format, _gptq, _layers as ops, _native
+from velta import _core, _format, _gptq, _native
+from velta import _layers as ops
 
 
 def frame(raw, payload=b""):
