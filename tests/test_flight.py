@@ -270,7 +270,35 @@ class TestFlightRecorderAndAudit(unittest.TestCase):
             saved = json.loads(audit_json.read_text())
             self.assertTrue(saved["passed"])
 
-            # CLI audit fail when max-drift is impossibly negative
+            # Invalid max_drift values (NaN, Inf, negative) are rejected cleanly.
+            for bad in (float("nan"), float("inf"), float("-inf"), -1.0):
+                with self.assertRaisesRegex(ValueError, "max_drift"):
+                    velta.audit(model_path, samples=1, warmup=0, max_drift=bad)
+
+            for bad_arg in ("nan", "inf", "-1.0"):
+                bad_cli = subprocess.run(
+                    [
+                        sys.executable,
+                        "-m",
+                        "velta",
+                        "audit",
+                        str(model_path),
+                        "--samples",
+                        "1",
+                        "--warmup",
+                        "0",
+                        "--max-drift",
+                        bad_arg,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(bad_cli.returncode, 2, bad_cli.stderr)
+                self.assertIn("max_drift", bad_cli.stderr)
+
+            # CLI audit fail (exit code 1) when an output is non-finite.
+            nan_inputs = Path(tmp) / "nan_inputs.npz"
+            np.savez(nan_inputs, np.full((1, 4, 16), np.nan, dtype=np.float32))
             fail = subprocess.run(
                 [
                     sys.executable,
@@ -278,12 +306,12 @@ class TestFlightRecorderAndAudit(unittest.TestCase):
                     "velta",
                     "audit",
                     str(model_path),
+                    "--inputs",
+                    str(nan_inputs),
                     "--samples",
-                    "2",
+                    "1",
                     "--warmup",
                     "0",
-                    "--max-drift",
-                    "-1.0",
                 ],
                 capture_output=True,
                 text=True,

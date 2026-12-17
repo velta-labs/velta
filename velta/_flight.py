@@ -7,7 +7,7 @@ import struct
 import zlib
 from collections import deque
 from hashlib import sha256
-from math import prod
+from math import isfinite, prod
 from pathlib import Path
 from time import perf_counter_ns, time_ns
 
@@ -334,6 +334,10 @@ def audit(
     """Verify exact/fast numerical drift, zero-NaN health, cross-device exactness, and latency."""
     if samples < 1 or warmup < 0:
         raise ValueError("samples must be positive and warmup nonnegative")
+    if max_drift is not None and (
+        isinstance(max_drift, bool) or not isfinite(max_drift) or max_drift < 0.0
+    ):
+        raise ValueError("max_drift must be finite and non-negative")
     path = Path(program_path)
     target_device = "cpu" if device is None else device
     has_native = _native.available()
@@ -437,7 +441,7 @@ def audit(
     if max_drift is not None:
         if max_abs_drift is None:
             reasons.append("fast mode unavailable; cannot verify max_drift")
-        elif max_abs_drift > max_drift:
+        elif not (max_abs_drift <= max_drift):
             reasons.append(
                 f"fast vs exact max_abs_drift {max_abs_drift:.6g} exceeds --max-drift {max_drift:.6g}"
             )

@@ -45,12 +45,23 @@ struct CameraSpec {
 
 namespace detail {
 
-// Extract a positive integer field from a flat/nested JSON string without external deps.
+// Extract a top-level positive integer field from a JSON object without external deps.
 inline bool parse_json_uint(const char *json, const char *key, size_t *out) noexcept {
     if (!json || !key || !out) return false;
     const size_t key_len = std::strlen(key);
     const char *p = json;
+    int depth = 0;
     while (*p) {
+        if (*p == '{' || *p == '[') {
+            ++depth;
+            ++p;
+            continue;
+        }
+        if (*p == '}' || *p == ']') {
+            if (depth > 0) --depth;
+            ++p;
+            continue;
+        }
         if (*p != '"') {
             ++p;
             continue;
@@ -62,7 +73,7 @@ inline bool parse_json_uint(const char *json, const char *key, size_t *out) noex
         }
         const size_t len = static_cast<size_t>(p - start);
         if (*p == '"') ++p;
-        if (len != key_len || std::memcmp(start, key, key_len) != 0) continue;
+        if (depth != 1 || len != key_len || std::memcmp(start, key, key_len) != 0) continue;
         while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') ++p;
         if (*p != ':') continue;
         ++p;
@@ -279,14 +290,24 @@ public:
 
         out_storage_.resize(n_out);
         out_ptrs_.resize(n_out);
+        bool any_named_output = false;
+        bool found_action_output = false;
         for (size_t i = 0; i < n_out; ++i) {
             const velta_tensor_info info = velta_program_output_info(program_.get(), i);
             out_storage_[i].assign(info.nbytes, 0);
             out_ptrs_[i] = out_storage_[i].data();
             const char *raw_name = velta_program_output_name(program_.get(), i);
-            if (raw_name && std::strcmp(raw_name, "action") == 0) {
-                action_out_idx_ = i;
+            if (raw_name && raw_name[0] != '\0') {
+                any_named_output = true;
+                if (std::strcmp(raw_name, "action") == 0) {
+                    action_out_idx_ = i;
+                    found_action_output = true;
+                }
             }
+        }
+        if (any_named_output && !found_action_output) {
+            throw std::runtime_error(
+                "Model outputs are named, but none is named 'action'");
         }
 
         const velta_tensor_info act = velta_program_output_info(program_.get(), action_out_idx_);

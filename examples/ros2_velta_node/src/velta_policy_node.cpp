@@ -160,6 +160,17 @@ private:
         return async_mode_ ? async_runner_->runner() : *sync_runner_;
     }
 
+    bool expired_at(const ReceiptTime &time, Clock::time_point now) const noexcept {
+        return time && max_obs_age_ms_ > 0.0 &&
+               now - *time > std::chrono::duration<double, std::milli>(max_obs_age_ms_);
+    }
+
+    void reset_for_gap() {
+        if (async_mode_) async_runner_->reset();
+        else sync_runner_->reset();
+        observations_active_ = false;
+    }
+
     void on_joint_state(const sensor_msgs::msg::JointState &msg) {
         const auto received = Clock::now();
         if (msg.position.size() < state_scratch_.size()) {
@@ -170,7 +181,21 @@ private:
             return;
         }
         for (size_t i = 0; i < state_scratch_.size(); ++i) {
+            if (!std::isfinite(static_cast<float>(msg.position[i]))) {
+                RCLCPP_WARN_THROTTLE(
+                    get_logger(), *get_clock(), 1000,
+                    "JointState position[%zu] is non-finite, ignoring message", i);
+                return;
+            }
+        }
+        for (size_t i = 0; i < state_scratch_.size(); ++i) {
             state_scratch_[i] = static_cast<float>(msg.position[i]);
+        }
+        if (observations_active_ && expired_at(state_time_, received)) {
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 1000,
+                "Joint state recovered after timeout gap, resetting policy queue");
+            reset_for_gap();
         }
         if (async_mode_) {
             async_runner_->set_state(state_scratch_.data(), state_scratch_.size());
@@ -201,6 +226,12 @@ private:
                 cam_idx, msg.data.size(), expected_bytes);
             return;
         }
+        if (observations_active_ && expired_at(image_times_[cam_idx], received)) {
+            RCLCPP_WARN_THROTTLE(
+                get_logger(), *get_clock(), 1000,
+                "Camera %zu recovered after timeout gap, resetting policy queue", cam_idx);
+            reset_for_gap();
+        }
         const bool ok =
             async_mode_
                 ? async_runner_->set_image_hwc_u8(
@@ -219,12 +250,8 @@ private:
 
     bool observations_ready() {
         const auto now = Clock::now();
-        const auto expired = [&](const ReceiptTime &time) {
-            return time && max_obs_age_ms_ > 0.0 &&
-                   now - *time > std::chrono::duration<double, std::milli>(max_obs_age_ms_);
-        };
         bool ready = !policy_info().has_state() || state_time_.has_value();
-        if (expired(state_time_)) {
+        if (expired_at(state_time_, now)) {
             RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000,
                                   "Joint state timed out, withholding actions");
             ready = false;
@@ -232,7 +259,7 @@ private:
         for (size_t i = 0; i < image_times_.size(); ++i) {
             if (!image_times_[i]) {
                 ready = false;
-            } else if (expired(image_times_[i])) {
+            } else if (expired_at(image_times_[i], now)) {
                 RCLCPP_ERROR_THROTTLE(get_logger(), *get_clock(), 1000,
                                       "Camera %zu timed out, withholding actions", i);
                 ready = false;
@@ -240,8 +267,7 @@ private:
         }
         if (!ready && observations_active_) {
             // Discard queued actions, history and in-flight results from before the gap.
-            if (async_mode_) async_runner_->reset();
-            else sync_runner_->reset();
+            reset_for_gap();
         }
         observations_active_ = ready;
         return ready;
