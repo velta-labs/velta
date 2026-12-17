@@ -10,7 +10,7 @@ from unittest.mock import patch
 import numpy as np
 
 import velta
-from bench._gate import build, check
+from bench._gate import build, check, check_outputs, vnni_active
 from tests.test_dag import saved
 from tests.test_program import checked
 from velta import _bf16, _core, _native
@@ -75,7 +75,14 @@ class TestInt4(unittest.TestCase):
                 b = rng.standard_normal(n, dtype="f4")
                 p = projection(x, w, b)
                 expected = self.compare(p, x)
-                check(expected, _native.run_fast(p, x), "fast", "fast")
+                check_outputs(
+                    p,
+                    expected,
+                    _native.run_fast(p, x),
+                    "fast",
+                    "fast",
+                    vnni=vnni_active("velta._native:run_fast"),
+                )
         # Extreme finite scale exercises the fast-mode unscaled group fallback.
         x = np.full((1, 8, 128), 2.0**-120, dtype="f4")
         w = np.full((64, 128), 2.0**124, dtype="f4")
@@ -106,7 +113,14 @@ class TestInt4(unittest.TestCase):
         self.assertIn(-8, _bf16.unpack4(p_full._plan[0].op.weight))
         expected = self.compare(p_full, x_full)
         if _native.available():
-            check(expected, _native.run_fast(p_full, x_full), "neg8 fast", "fast")
+            check_outputs(
+                p_full,
+                expected,
+                _native.run_fast(p_full, x_full),
+                "neg8 fast",
+                "fast",
+                vnni=vnni_active("velta._native:run_fast"),
+            )
         for bad in (np.nan, np.inf, -np.inf):
             w[0, -1] = bad
             with self.assertRaisesRegex(ValueError, "finite"):
