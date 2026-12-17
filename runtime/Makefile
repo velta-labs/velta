@@ -76,8 +76,59 @@ KERNEL_ASAN_OBJS += $(EXTRA_FAST_NAME)_asan.o
 endif
 endif
 
-.PHONY: all clean asan
+.PHONY: all clean asan install
 all: $(LINK) velta-run
+
+PREFIX ?= /usr/local
+VERSION := $(shell sed -n 's/^#define VELTA_VERSION "\(.*\)"/\1/p' velta.h)
+
+install: all
+	install -d "$(DESTDIR)$(PREFIX)/include" \
+		"$(DESTDIR)$(PREFIX)/lib" \
+		"$(DESTDIR)$(PREFIX)/bin" \
+		"$(DESTDIR)$(PREFIX)/lib/pkgconfig" \
+		"$(DESTDIR)$(PREFIX)/lib/cmake/Velta"
+	install -m 644 velta.h "$(DESTDIR)$(PREFIX)/include/velta.h"
+	install -m 755 $(LIB) "$(DESTDIR)$(PREFIX)/lib/$(LIB)"
+	ln -sf $(LIB) "$(DESTDIR)$(PREFIX)/lib/$(LINK)"
+	install -m 755 velta-run "$(DESTDIR)$(PREFIX)/bin/velta-run"
+	printf '%s\n' \
+		'prefix=$(PREFIX)' \
+		'exec_prefix=$${prefix}' \
+		'libdir=$${exec_prefix}/lib' \
+		'includedir=$${prefix}/include' \
+		'' \
+		'Name: velta' \
+		'Description: Zero-dependency C11 runtime for compiled .velta policies' \
+		'Version: $(VERSION)' \
+		'Libs: -L$${libdir} -lvelta' \
+		'Libs.private: -lm $(LDLIBS)' \
+		'Cflags: -I$${includedir}' \
+		> "$(DESTDIR)$(PREFIX)/lib/pkgconfig/velta.pc"
+	printf '%s\n' \
+		'get_filename_component(_velta_prefix "$${CMAKE_CURRENT_LIST_DIR}/../../.." ABSOLUTE)' \
+		'if(NOT TARGET Velta::velta)' \
+		'  add_library(Velta::velta SHARED IMPORTED)' \
+		'  set_target_properties(Velta::velta PROPERTIES' \
+		'    IMPORTED_LOCATION "$${_velta_prefix}/lib/$(LIB)"' \
+		'    INTERFACE_INCLUDE_DIRECTORIES "$${_velta_prefix}/include"' \
+		'  )' \
+		'endif()' \
+		'set(Velta_VERSION "$(VERSION)")' \
+		'set(Velta_FOUND TRUE)' \
+		'unset(_velta_prefix)' \
+		> "$(DESTDIR)$(PREFIX)/lib/cmake/Velta/VeltaConfig.cmake"
+	printf '%s\n' \
+		'set(PACKAGE_VERSION "$(VERSION)")' \
+		'if(PACKAGE_VERSION VERSION_LESS PACKAGE_FIND_VERSION)' \
+		'  set(PACKAGE_VERSION_COMPATIBLE FALSE)' \
+		'else()' \
+		'  set(PACKAGE_VERSION_COMPATIBLE TRUE)' \
+		'  if(PACKAGE_FIND_VERSION STREQUAL PACKAGE_VERSION)' \
+		'    set(PACKAGE_VERSION_EXACT TRUE)' \
+		'  endif()' \
+		'endif()' \
+		> "$(DESTDIR)$(PREFIX)/lib/cmake/Velta/VeltaConfigVersion.cmake"
 
 ifneq ($(KERNEL_OBJS),)
 $(EXACT).o: $(KERNEL_DIR)/$(EXACT).c $(KERNEL_SRCS) $(HEADERS) Makefile

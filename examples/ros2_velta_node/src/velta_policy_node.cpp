@@ -27,6 +27,15 @@ int32_t parse_mode(const std::string &name) {
     throw std::invalid_argument("Unsupported mode parameter: " + name);
 }
 
+std::string default_camera_topic(const std::string &input_name) {
+    constexpr const char *kPrefix = "observation.images.";
+    std::string suffix = input_name;
+    if (suffix.rfind(kPrefix, 0) == 0) {
+        suffix.erase(0, std::char_traits<char>::length(kPrefix));
+    }
+    return "/camera/" + suffix + "/image_raw";
+}
+
 }  // namespace
 
 class VeltaPolicyNode : public rclcpp::Node {
@@ -46,6 +55,8 @@ public:
             declare_parameter<std::string>("state_topic", "/joint_states");
         const auto image_topic =
             declare_parameter<std::string>("image_topic", "/camera/image_raw");
+        const auto image_topics = declare_parameter<std::vector<std::string>>(
+            "image_topics", std::vector<std::string>{});
         const auto action_topic =
             declare_parameter<std::string>("action_topic", "/velta/action");
 
@@ -64,17 +75,18 @@ public:
             throw std::runtime_error(std::string("Warm-up failed: ") + err);
         }
 
-        // Pre-size outbound message and scratch state buffer once at startup.
+        // Pre-size outbound message, scratch state buffer, and camera flags once at startup.
         action_msg_.data.assign(runner_->action_dim(), 0.0f);
         state_scratch_.assign(runner_->state_dim(), 0.0f);
+        has_image_msg_.assign(runner_->num_cameras(), 0);
 
         RCLCPP_INFO(
             get_logger(),
-            "Loaded %s (velta %s, %s, params=%.2f MiB, arena=%.2f MiB, chunk=%zu, action_dim=%zu)",
+            "Loaded %s (velta %s, %s, params=%.2f MiB, arena=%.2f MiB, cameras=%zu, chunk=%zu, action_dim=%zu)",
             cfg.model_path.c_str(), velta_version(), velta_cpu_features(),
             static_cast<double>(runner_->parameter_bytes()) / (1024.0 * 1024.0),
             static_cast<double>(runner_->arena_bytes()) / (1024.0 * 1024.0),
-            runner_->chunk_size(), runner_->action_dim());
+            runner_->num_cameras(), runner_->chunk_size(), runner_->action_dim());
 
         action_pub_ = create_publisher<std_msgs::msg::Float32MultiArray>(action_topic, 10);
 
@@ -85,12 +97,30 @@ public:
                     on_joint_state(*msg);
                 });
         }
-        if (runner_->has_image()) {
-            image_sub_ = create_subscription<sensor_msgs::msg::Image>(
-                image_topic, rclcpp::SensorDataQoS(),
-                [this](const sensor_msgs::msg::Image::SharedPtr msg) {
-                    on_image(*msg);
-                });
+
+        const size_t n_cams = runner_->num_cameras();
+        if (!image_topics.empty() && image_topics.size() != n_cams) {
+            throw std::invalid_argument(
+                "image_topics length (" + std::to_string(image_topics.size()) +
+                ") must match model camera count (" + std::to_string(n_cams) + ")");
+        }
+        image_subs_.reserve(n_cams);
+        for (size_t i = 0; i < n_cams; ++i) {
+            std::string topic;
+            if (!image_topics.empty()) {
+                topic = image_topics[i];
+            } else if (n_cams == 1) {
+                topic = image_topic;
+            } else {
+                topic = default_camera_topic(runner_->camera(i).name);
+            }
+            RCLCPP_INFO(get_logger(), "Camera %zu (%s) -> %s",
+                        i, runner_->camera(i).name.c_str(), topic.c_str());
+            image_subs_.push_back(create_subscription<sensor_msgs::msg::Image>(
+                topic, rclcpp::SensorDataQoS(),
+                [this, i](const sensor_msgs::msg::Image::SharedPtr msg) {
+                    on_image(i, *msg);
+                }));
         }
 
         const auto period = std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -114,7 +144,7 @@ private:
         has_state_msg_ = true;
     }
 
-    void on_image(const sensor_msgs::msg::Image &msg) {
+    void on_image(size_t cam_idx, const sensor_msgs::msg::Image &msg) {
         const bool is_rgb8 = (msg.encoding == "rgb8");
         const bool is_bgr8 = (msg.encoding == "bgr8");
         if (!is_rgb8 && !is_bgr8) {
@@ -128,22 +158,22 @@ private:
                                            : static_cast<size_t>(msg.width) * 3;
         const size_t expected_bytes = row_stride * static_cast<size_t>(msg.height);
         if (msg.data.size() < expected_bytes ||
-            !runner_->set_image_hwc_u8(msg.data.data(), msg.width, msg.height,
+            !runner_->set_image_hwc_u8(cam_idx, msg.data.data(), msg.width, msg.height,
                                        is_bgr8, row_stride)) {
-            const auto shape = runner_->image_shape();
+            const auto shape = runner_->image_shape(cam_idx);
             RCLCPP_WARN_THROTTLE(
                 get_logger(), *get_clock(), 5000,
-                "Image %ux%u does not match model input %zux%zu",
-                msg.width, msg.height, shape.width, shape.height);
+                "Camera %zu image %ux%u does not match model input %zux%zu",
+                cam_idx, msg.width, msg.height, shape.width, shape.height);
             return;
         }
-        has_image_msg_ = true;
+        has_image_msg_[cam_idx] = 1;
     }
 
     void on_control_tick() {
-        if ((runner_->has_state() && !has_state_msg_) ||
-            (runner_->has_image() && !has_image_msg_)) {
-            return;
+        if (runner_->has_state() && !has_state_msg_) return;
+        for (uint8_t ready : has_image_msg_) {
+            if (!ready) return;
         }
         char err[256] = {};
         bool ran = false;
@@ -162,11 +192,11 @@ private:
     std::vector<float> state_scratch_;
     std_msgs::msg::Float32MultiArray action_msg_;
     bool has_state_msg_ = false;
-    bool has_image_msg_ = false;
+    std::vector<uint8_t> has_image_msg_;
 
     rclcpp::Publisher<std_msgs::msg::Float32MultiArray>::SharedPtr action_pub_;
     rclcpp::Subscription<sensor_msgs::msg::JointState>::SharedPtr state_sub_;
-    rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr image_sub_;
+    std::vector<rclcpp::Subscription<sensor_msgs::msg::Image>::SharedPtr> image_subs_;
     rclcpp::TimerBase::SharedPtr timer_;
 };
 
