@@ -61,11 +61,11 @@ For single-input models, you can also pass a layer list as accepted by `x.sequen
 |---|---|
 | Linear | Applied on the last axis at every leading position |
 | Conv2d, Conv1d | Zero padding; `groups` divides input and output channels (includes depthwise). PyTorch `Conv1d` lowers to `(1, K)` `Conv2d` |
-| BatchNorm2d | Folded into an immediately preceding Conv2d (eval mode with running stats) in float64, rounded to float32 before quantization. Branching off pre-BN Conv2d requires separate convs |
+| BatchNorm1d, BatchNorm2d | Eval mode with running stats (float64 fold -> float32). `BatchNorm2d` folds into an immediately preceding `Conv2d` (branching requires separate convs); `BatchNorm1d` lowers to channel-wise affine `mul + add` on `(1, C)` or `(1, C, T)` |
 | MaxPool2d | Stride defaults to kernel; padding ≤ `kernel // 2` per side; no `ceil_mode` or indices; padding never wins; NaNs propagate |
 | Global average | Mean over spatial axes `(2, 3)`, optional `keepdim=True` |
 | LayerNorm, RMSNorm, GroupNorm | Last axis for LayerNorm/RMSNorm; PyTorch `GroupNorm` lowers to `Reshape -> LayerNorm -> Reshape` + affine |
-| ReLU, ReLU6, SiLU, Mish, Tanh, GELU, Sigmoid, Clamp | GELU supports `approximate="none"` (erf) and `"tanh"`. PyTorch `Sigmoid` lowers via `0.5 * tanh(0.5 * x) + 0.5`; `clamp(min, max)` supports finite scalar bounds |
+| ReLU, ReLU6, SiLU, Mish, Tanh, GELU, Sigmoid, Hardswish, Hardsigmoid, Clamp | GELU supports `approximate="none"` (erf) and `"tanh"`. PyTorch `Sigmoid` lowers via `tanh`; `Hardswish`/`Hardsigmoid` lower via `relu6`; `clamp(min, max)` supports finite scalar bounds |
 | Dropout | Eval mode only, Python float `p` in `[0, 1]`; omitted from graph |
 | `+`, `-`, `*`, `/`, unary `-` | Float tensors (including frozen constants), NumPy broadcasting; PyTorch accepts finite float/int scalars on `+`, `-`, `*`, and nonzero scalar divisors on `/` (no `alpha`) |
 | `<=` | Matching `float32`, `int32`, or `bool` tensors, broadcast to `bool` |

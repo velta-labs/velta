@@ -256,6 +256,8 @@ _FUNCTIONS = {
     F.silu: nn.SiLU,
     F.mish: nn.Mish,
     F.gelu: nn.GELU,
+    F.hardswish: nn.Hardswish,
+    F.hardsigmoid: nn.Hardsigmoid,
 }
 _BINARY = {
     operator.le: "le",
@@ -702,6 +704,83 @@ def capture(model: nn.Module, specs: tuple[Input, ...]):
                 y = emit("tanh", y)
                 y = emit("mul", y, half)
                 y = emit("add", y, half)
+                if len(node.users) == 1:
+                    fresh.add(node)
+                values[node] = y
+                continue
+            if type(layer) in (nn.Hardswish, nn.Hardsigmoid):
+                if isinstance(layer.inplace, fx.Node):
+                    raise NotImplementedError(
+                        f"{name} requires a constant inplace flag"
+                    )
+                if layer.inplace and args[0] not in fresh:
+                    raise NotImplementedError(
+                        f"Unsupported {name} with inplace=True. It could change the input "
+                        "or a value with multiple users"
+                    )
+                x_id = value(args[0])
+                hsig = emit(
+                    "mul",
+                    emit("relu6", emit("add", x_id, scalar_param(3.0, f"{name} bias"))),
+                    scalar_param(1.0 / 6.0, f"{name} inv6"),
+                )
+                y = emit("mul", x_id, hsig) if type(layer) is nn.Hardswish else hsig
+                if len(node.users) == 1:
+                    fresh.add(node)
+                values[node] = y
+                continue
+            if type(layer) is nn.BatchNorm1d:
+                if layer.training:
+                    raise NotImplementedError(f"Unsupported {name} in training mode")
+                mean_t = getattr(layer, "running_mean", None)
+                var_t = getattr(layer, "running_var", None)
+                if not layer.track_running_stats or mean_t is None or var_t is None:
+                    raise ValueError(f"{name} requires running statistics")
+                x_id = value(args[0])
+                in_shape = shapes[x_id]
+                if (
+                    len(in_shape) not in (2, 3)
+                    or in_shape[0] != 1
+                    or in_shape[1] != layer.num_features
+                ):
+                    raise ValueError(
+                        f"{name} expects (1, {layer.num_features}) or "
+                        f"(1, {layer.num_features}, T) input, got {in_shape}"
+                    )
+                if not math.isfinite(layer.eps) or layer.eps < 0:
+                    raise ValueError(f"{name} eps must be finite and non-negative")
+                mean_a = parameter(mean_t, f"{name} running mean").astype(np.float64)
+                var_a = parameter(var_t, f"{name} running variance").astype(np.float64)
+                denom = var_a + float(layer.eps)
+                if np.any(denom <= 0) or not np.all(np.isfinite(denom)):
+                    raise ValueError(
+                        f"{name} running variance + eps must be positive and finite"
+                    )
+                scale = 1.0 / np.sqrt(denom)
+                if layer.weight is not None:
+                    scale = scale * parameter(layer.weight, f"{name} weight").astype(
+                        np.float64
+                    )
+                shift = -mean_a * scale
+                if layer.bias is not None:
+                    shift = shift + parameter(layer.bias, f"{name} bias").astype(
+                        np.float64
+                    )
+                scale_f = scale.astype(np.float32)
+                shift_f = shift.astype(np.float32)
+                if not (np.all(np.isfinite(scale_f)) and np.all(np.isfinite(shift_f))):
+                    raise ValueError(f"{name} folded scale/bias must be finite float32")
+                view = (1, layer.num_features) + (1,) * (len(in_shape) - 2)
+                y = emit(
+                    "mul",
+                    x_id,
+                    param(torch.from_numpy(scale_f.reshape(view)), f"{name} scale"),
+                )
+                y = emit(
+                    "add",
+                    y,
+                    param(torch.from_numpy(shift_f.reshape(view)), f"{name} shift"),
+                )
                 if len(node.users) == 1:
                     fresh.add(node)
                 values[node] = y

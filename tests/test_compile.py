@@ -519,6 +519,42 @@ class TestActivationsAndNorms(unittest.TestCase):
         p2d = velta.compile(gn2d, (img,))
         torch.testing.assert_close(p2d(img), gn2d(img), atol=1e-5, rtol=1e-5)
 
+    def test_batchnorm1d_and_hard_activations(self):
+        class MobileBlock(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv = nn.Conv1d(4, 8, 3, padding=1)
+                self.bn1 = nn.BatchNorm1d(8)
+                self.hs = nn.Hardswish()
+                self.hsig = nn.Hardsigmoid()
+                self.fc = nn.Linear(8, 6)
+                self.bn2 = nn.BatchNorm1d(6, affine=False)
+
+            def forward(self, x):
+                x = self.hs(self.bn1(self.conv(x)))
+                x = F.hardswish(x) + self.hsig(x) + F.hardsigmoid(x)
+                return self.bn2(self.fc(x[:, :, 0]))
+
+        torch.manual_seed(3)
+        model = MobileBlock()
+        # Populate non-trivial running stats before eval.
+        model.train()
+        _ = model(torch.randn(4, 4, 8))
+        model.eval()
+
+        x = torch.randn(1, 4, 8)
+        for arith, tol in (("float32", 1e-5), ("bf16-int8", 5e-2)):
+            with self.subTest(arithmetic=arith):
+                p = velta.compile(model, (x,), arithmetic=arith)
+                torch.testing.assert_close(p(x), model(x), atol=tol, rtol=tol)
+
+        # Reject training mode and unsafe inplace hard activations on inputs.
+        bn_train = nn.BatchNorm1d(4).train()
+        with self.assertRaisesRegex(NotImplementedError, "training"):
+            velta.compile(bn_train, (torch.randn(1, 4),))
+        with self.assertRaisesRegex(NotImplementedError, "inplace"):
+            velta.compile(nn.Hardswish(inplace=True), (torch.randn(1, 4),))
+
     def test_normalization(self):
         x = torch.tensor([[[0.0, 1e-4, 2e-4], [-1.0, 2.0, 3.0]]])
         for layer in (
