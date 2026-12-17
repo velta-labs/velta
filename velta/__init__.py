@@ -21,17 +21,23 @@ from ._core import load_file as load_file
 from ._execution import Backend as Backend
 from ._execution import Device as Device
 from ._execution import Mode as Mode
+from ._flight import FlightRecorder as FlightRecorder
+from ._flight import audit as audit
+from ._flight import replay as replay
 from ._layers import Arithmetic as Arithmetic
 
 __all__ = [
     "Arithmetic",
     "Backend",
     "Device",
+    "FlightRecorder",
     "Mode",
     "Program",
+    "audit",
     "compile",
     "load",
     "load_file",
+    "replay",
 ]
 
 if TYPE_CHECKING:
