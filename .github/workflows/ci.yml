@@ -160,15 +160,21 @@ jobs:
         with:
           python-version: "3.12"
       - run: |
-          make -j3 -C kernels/cuda
-          cuobjdump --list-elf kernels/cuda/libvelta_cuda.so | grep -q sm_80
-          cuobjdump --list-elf kernels/cuda/libvelta_cuda.so | grep -q sm_86
-          cuobjdump --list-elf kernels/cuda/libvelta_cuda.so | grep -q sm_87
-          cuobjdump --list-elf kernels/cuda/libvelta_cuda.so | grep -q sm_89
-          cuobjdump --list-elf kernels/cuda/libvelta_cuda.so | grep -q sm_90
-          cuobjdump --list-ptx kernels/cuda/libvelta_cuda.so | grep -q sm_90.ptx
           uv build --wheel packaging/cuda --out-dir dist
-          unzip -Z1 dist/velta_cuda-*.whl | grep -Fx velta_cuda/libvelta_cuda.so
+          uv run --no-project python - <<'PY'
+          import glob, subprocess, tempfile, zipfile
+          wheels = glob.glob("dist/velta_cuda-*.whl")
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              assert "velta_cuda/libvelta_cuda.so" in zf.namelist(), zf.namelist()
+              with tempfile.TemporaryDirectory() as tmp:
+                  lib = zf.extract("velta_cuda/libvelta_cuda.so", tmp)
+                  elf = subprocess.check_output(["cuobjdump", "--list-elf", lib], text=True)
+                  ptx = subprocess.check_output(["cuobjdump", "--list-ptx", lib], text=True)
+                  for sm in ("sm_80", "sm_86", "sm_87", "sm_89", "sm_90"):
+                      assert sm in elf, (sm, elf)
+                  assert "sm_90.ptx" in ptx, ptx
+          PY
       - uses: actions/upload-artifact@v4
         with:
           name: wheels-cuda-x86_64
