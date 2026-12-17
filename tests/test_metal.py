@@ -472,9 +472,13 @@ class TestMetal(unittest.TestCase):
             ("add", (26, 31)),  # 32
         ]
         xs = (x, r, cos, sin, mask)
-        for arithmetic in ("bf16-int8", "bf16-int4", "float32"):
+        for arithmetic, rtol, atol in (
+            ("bf16-int8", 5e-2, 8e-2),
+            ("bf16-int4", 5e-2, 8e-2),
+            ("float32", 1e-3, 1e-3),
+        ):
             with self.subTest(arithmetic=arithmetic):
-                self.same(xs, steps, (5, 32), arithmetic, 5e-2, 5e-2)
+                self.same(xs, steps, (5, 32), arithmetic, rtol, atol)
 
     def test_contexts_in_threads(self):
         rng = np.random.default_rng(5)

@@ -102,6 +102,10 @@ jobs:
           velta doctor | grep -F "Metal plugin: found"
           velta-run --version
           velta-run info model.velta
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-arm64
+          path: dist/*.whl
 
   sanitize:
     runs-on: ubuntu-24.04
