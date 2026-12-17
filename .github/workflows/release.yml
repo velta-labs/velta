@@ -1,0 +1,215 @@
+name: Release
+
+"on":
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      publish_pypi:
+        description: "Publish distributions to PyPI via Trusted Publishing"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify-version:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Verify package versions and release hygiene
+        run: |
+          uv venv
+          . .venv/bin/activate
+          uv pip install numpy
+          python - <<'PY'
+          import os, re
+          from pathlib import Path
+
+          ref = os.environ.get("GITHUB_REF_NAME", "")
+          py = re.search(r'(?m)^version = "([^"]+)"$', Path("pyproject.toml").read_text()).group(1)
+          cuda = re.search(r'(?m)^version = "([^"]+)"$', Path("packaging/cuda/pyproject.toml").read_text()).group(1)
+          hdr = re.search(r'(?m)^#define VELTA_VERSION "([^"]+)"$', Path("runtime/velta.h").read_text()).group(1)
+          ros = re.search(r'<version>([^<]+)</version>', Path("examples/ros2_velta_node/package.xml").read_text()).group(1)
+          assert py == cuda == hdr == ros, (py, cuda, hdr, ros)
+          if os.environ.get("GITHUB_REF_TYPE") == "tag":
+              expected = ref.removeprefix("v")
+              assert py == expected, f"Tag {ref} does not match package version {py}"
+          print(f"Verified release version: {py}")
+          PY
+          python -m unittest -v tests.test_launch_hygiene
+
+  build-linux:
+    needs: verify-version
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and repair manylinux wheel
+        run: |
+          export PATH="/opt/python/cp312-cp312/bin:$PATH"
+          pip wheel . --no-deps -w dist
+          auditwheel repair --plat manylinux_2_28_${{ matrix.arch }} dist/*.whl -w wheelhouse
+          size=$(stat -c %s wheelhouse/*.whl)
+          echo "Linux CPU wheel size is $size bytes (limit 1048576)"
+          test "$size" -le 1048576
+      - name: Smoke-test wheel outside checkout
+        run: |
+          /opt/python/cp312-cp312/bin/python -m venv /tmp/smoke
+          . /tmp/smoke/bin/activate
+          pip install numpy
+          pip install --no-deps wheelhouse/*.whl
+          python -c 'from tests.test_program import HEADER, PARAMS, checked; open("/tmp/model.velta", "wb").write(checked(HEADER + PARAMS))'
+          cd /tmp
+          python -c 'import numpy as np, velta; m = velta.load_file("model.velta", backend="native"); assert m(np.ones((1, 3), "f4")).item() == 1.25'
+          velta-run --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-${{ matrix.arch }}
+          path: wheelhouse/*.whl
+
+  build-macos:
+    needs: verify-version
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Build and smoke-test portable macOS wheel with Metal
+        run: |
+          test "$(uname -m)" = arm64
+          VELTA_PORTABLE_WHEEL=1 uv build --wheel --out-dir dist
+          unzip -Z1 dist/*.whl | grep -Fx velta/_lib/libvelta_metal.dylib
+          uv venv "$RUNNER_TEMP/smoke"
+          . "$RUNNER_TEMP/smoke/bin/activate"
+          uv pip install dist/*.whl
+          python -c 'import os; from pathlib import Path; from tests.test_program import HEADER, PARAMS, checked; (Path(os.environ["RUNNER_TEMP"]) / "model.velta").write_bytes(checked(HEADER + PARAMS))'
+          cd "$RUNNER_TEMP"
+          python - <<'PY'
+          import ctypes, pathlib, subprocess
+          import numpy as np
+          import velta
+          libs = pathlib.Path(velta.__file__).parent / "_lib"
+          deps = subprocess.check_output(["otool", "-L", libs / "libvelta.1.dylib"], text=True)
+          assert "libomp" not in deps, deps
+          for name in ("libvelta.1.dylib", "libvelta_metal.dylib"):
+              load_cmds = subprocess.check_output(["otool", "-l", libs / name], text=True)
+              assert "minos 15.0" in load_cmds, (name, load_cmds)
+          ctypes.CDLL(str(libs / "libvelta_metal.dylib"))
+          model = velta.load_file("model.velta", backend="native")
+          assert model(np.ones((1, 3), "f4")).item() == 1.25
+          PY
+          velta-run --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-arm64
+          path: dist/*.whl
+
+  build-cuda:
+    needs: verify-version
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.6.3-devel-ubuntu22.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Build and verify multi-SM + PTX CUDA wheel
+        run: |
+          uv build --wheel packaging/cuda --out-dir dist
+          uv run --no-project python - <<'PY'
+          import glob, subprocess, tempfile, zipfile
+          wheels = glob.glob("dist/velta_cuda-*.whl")
+          assert len(wheels) == 1, wheels
+          with zipfile.ZipFile(wheels[0]) as zf:
+              assert "velta_cuda/libvelta_cuda.so" in zf.namelist(), zf.namelist()
+              with tempfile.TemporaryDirectory() as tmp:
+                  lib = zf.extract("velta_cuda/libvelta_cuda.so", tmp)
+                  elf = subprocess.check_output(["cuobjdump", "--list-elf", lib], text=True)
+                  ptx = subprocess.check_output(["cuobjdump", "--list-ptx", lib], text=True)
+                  for sm in ("sm_80", "sm_86", "sm_87", "sm_89", "sm_90"):
+                      assert sm in elf, (sm, elf)
+                  assert "sm_90.ptx" in ptx, ptx
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-cuda-x86_64
+          path: dist/velta_cuda-*.whl
+
+  build-sdist:
+    needs: verify-version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Build and validate source distribution
+        run: |
+          uv build --sdist --out-dir dist
+          uvx twine check dist/*
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-sdist
+          path: dist/*.tar.gz
+
+  github-release:
+    if: github.ref_type == 'tag'
+    needs: [build-linux, build-macos, build-cuda, build-sdist]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: release-assets
+          merge-multiple: true
+      - name: Check metadata and compute SHA-256 sums
+        run: |
+          uvx twine check release-assets/*.whl release-assets/*.tar.gz
+          (cd release-assets && sha256sum *.whl *.tar.gz > SHA256SUMS.txt)
+          cat release-assets/SHA256SUMS.txt
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" release-assets/* --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" release-assets/* \
+              --title "Velta ${GITHUB_REF_NAME#v}" \
+              --generate-notes
+          fi
+
+  publish-pypi:
+    if: >-
+      (github.ref_type == 'tag' && vars.PYPI_PUBLISH == 'true') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_pypi)
+    needs: [build-linux, build-macos, build-cuda, build-sdist]
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/

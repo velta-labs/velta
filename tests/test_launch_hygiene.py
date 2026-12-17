@@ -43,6 +43,10 @@ class TestLaunchHygiene(unittest.TestCase):
             (ROOT / "runtime/velta.h").read_text(),
             r'(?m)^#define VELTA_VERSION "0\.1\.0"$',
         )
+        self.assertRegex(
+            (ROOT / "examples/ros2_velta_node/package.xml").read_text(),
+            r"<version>0\.1\.0</version>",
+        )
 
     def test_documentation_links(self):
         documents = [
