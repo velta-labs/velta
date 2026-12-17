@@ -1,0 +1,42 @@
+"""Compatibility imports for layer descriptions and frontend helpers."""
+
+from ._builder import prune_outputs as prune_outputs
+from ._ir import (
+    Arithmetic as Arithmetic,
+    Attention as Attention,
+    Concat as Concat,
+    Elementwise as Elementwise,
+    Input as Input,
+    Layer as Layer,
+    Norm as Norm,
+    Operation as Operation,
+    Param as Param,
+    Permute as Permute,
+    Pool as Pool,
+    Projection as Projection,
+    Q4_GROUP as Q4_GROUP,
+    QInt4 as QInt4,
+    QInt8 as QInt8,
+    Reshape as Reshape,
+    Slice as Slice,
+    Step as Step,
+    Update as Update,
+    Value as Value,
+    is_view as is_view,
+    kind as kind,
+    valid_input as valid_input,
+)
+from ._readers import (
+    _padding as _padding,
+    basic_index as basic_index,
+    check_dropout as check_dropout,
+    conv2d_geometry as conv2d_geometry,
+    flattens_features as flattens_features,
+    fold_batchnorm as fold_batchnorm,
+    read_batchnorm as read_batchnorm,
+    read_norm as read_norm,
+    read_pool as read_pool,
+    spatial as spatial,
+    transpose as transpose,
+    unsqueeze as unsqueeze,
+)

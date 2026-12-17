@@ -1,0 +1,175 @@
+name: CI
+
+"on":
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 4 * * 1"
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uv tool install ruff
+      - run: ruff check . && ruff format --check .
+
+  test:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        python: ["3.10", "3.12"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: |
+          uv venv
+          . .venv/bin/activate
+          uv pip install --torch-backend=cpu -e '.[torch,tinygrad]'
+          make -C runtime
+          DEV=CPU python -m unittest
+          python -m bench.fuzz --backend velta._native:run_exact --trials 20
+          python -m bench.fuzz --backend velta._native:run_fast --mode fast --trials 20
+
+  numpy:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - run: |
+          uv venv
+          . .venv/bin/activate
+          uv pip install numpy
+          make -C runtime
+          DEV=CPU python -m unittest
+
+  macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Test the CPU runtime and Metal plugin
+        env:
+          OPENMP: ""
+        run: |
+          test "$(uname -m)" = arm64
+          make -C runtime OPENMP=
+          make -C kernels/metal
+          make -C runtime asan
+          uv venv
+          . .venv/bin/activate
+          uv pip install -e '.[torch,tinygrad]'
+          DEV=CPU python -m unittest
+      - name: Build and test the portable wheel outside the checkout
+        run: |
+          VELTA_PORTABLE_WHEEL=1 uv build --wheel
+          unzip -Z1 dist/*.whl | grep -Fx velta/_lib/libvelta_metal.dylib
+          uv venv "$RUNNER_TEMP/smoke"
+          . "$RUNNER_TEMP/smoke/bin/activate"
+          uv pip install dist/*.whl
+          python - <<'PY'
+          import os
+          from pathlib import Path
+          from tests.test_program import HEADER, PARAMS, checked
+          (Path(os.environ["RUNNER_TEMP"]) / "model.velta").write_bytes(checked(HEADER + PARAMS))
+          PY
+          cd "$RUNNER_TEMP"
+          python - <<'PY'
+          import ctypes, pathlib, subprocess
+          import numpy as np
+          import velta
+          libs = pathlib.Path(velta.__file__).parent / "_lib"
+          deps = subprocess.check_output(["otool", "-L", libs / "libvelta.1.dylib"], text=True)
+          assert "libomp" not in deps, deps
+          for name in ("libvelta.1.dylib", "libvelta_metal.dylib"):
+              load_cmds = subprocess.check_output(["otool", "-l", libs / name], text=True)
+              assert "minos 15.0" in load_cmds, (name, load_cmds)
+          ctypes.CDLL(str(libs / "libvelta_metal.dylib"))
+          model = velta.load_file("model.velta", backend="native")
+          assert model(np.ones((1, 3), "f4")).item() == 1.25
+          PY
+          velta doctor | grep -F "Metal plugin: found"
+          velta-run --version
+          velta-run info model.velta
+
+  sanitize:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -C runtime asan
+
+  wheels:
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    container: quay.io/pypa/manylinux_2_28_${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and repair
+        run: |
+          export PATH="/opt/python/cp312-cp312/bin:$PATH"
+          pip wheel . --no-deps -w dist
+          auditwheel repair --plat manylinux_2_28_${{ matrix.arch }} dist/*.whl -w wheelhouse
+          size=$(stat -c %s wheelhouse/*.whl)
+          echo "Linux CPU wheel size is $size bytes (limit 1048576)"
+          test "$size" -le 1048576
+      - name: Run the installed wheel outside the checkout
+        run: |
+          /opt/python/cp312-cp312/bin/python -m venv /tmp/smoke
+          . /tmp/smoke/bin/activate
+          pip install numpy
+          pip install --no-deps wheelhouse/*.whl
+          python -c 'from tests.test_program import HEADER, PARAMS, checked; open("/tmp/model.velta", "wb").write(checked(HEADER + PARAMS))'
+          cd /tmp
+          python - <<'PY'
+          import numpy as np
+          import velta
+          model = velta.load_file("model.velta", backend="native")
+          assert model(np.ones((1, 3), "f4")).item() == 1.25
+          PY
+          velta-run info model.velta
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-${{ matrix.arch }}
+          path: wheelhouse/*.whl
+
+  cuda-compile:
+    runs-on: ubuntu-24.04
+    container: nvidia/cuda:12.6.3-devel-ubuntu22.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: make -C kernels/cuda
+
+  lerobot:
+    if: github.event_name == 'workflow_dispatch' || github.event_name == 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          python-version: "3.12"
+      - name: Test velta export lerobot with local checkpoints
+        run: |
+          make -C runtime
+          uv venv
+          . .venv/bin/activate
+          uv pip install --torch-backend=cpu -e '.[lerobot]'
+          DEV=CPU python -m unittest -v \
+            tests.test_export tests.test_act tests.test_diffusion tests.test_pi0 \
+            tests.test_smolvla tests.test_dropin tests.test_lerobot_policy

@@ -1,0 +1,30 @@
+# Build products, environments and caches. Scratch work lives outside the checkout.
+.venv*/
+__pycache__/
+*.py[cod]
+.*_cache/
+*.so
+*.so.*
+*.dylib
+*.o
+*.a
+build/
+dist/
+wheelhouse/
+*.whl
+.env
+.velta-bench/
+*.bf
+*.fp
+# Weights, recordings and other data stay out of Git.
+*.velta
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.np[yz]
+*.parquet
+*.mp4
+/runtime/velta-run*
+/runtime/test_runtime*
+/examples/cpp_minimal
