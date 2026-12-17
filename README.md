@@ -28,7 +28,9 @@ The [v1 binary format](docs/architecture.md#the-velta-file) is in active pre-1.0
 
 ## Quick start
 
-Prebuilt PyPI wheels are planned. Until then, install from source with Python 3.10+ and [uv](https://docs.astral.sh/uv/getting-started/installation/):
+For NumPy-only deployment, grab a prebuilt wheel for Linux x86-64, Linux ARM64, macOS Apple silicon (with bundled Metal), or CUDA from [GitHub Releases (`v0.1.0`)](https://github.com/velta-labs/velta/releases/tag/v0.1.0), and try ready-to-run `.velta` robot policies from [Hugging Face](https://huggingface.co/velta-labs).
+
+To compile models or develop from source (Python 3.10+ and [uv](https://docs.astral.sh/uv/getting-started/installation/)):
 
 ```sh
 git clone https://github.com/velta-labs/velta.git
