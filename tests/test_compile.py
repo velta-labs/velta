@@ -10,6 +10,7 @@ import velta
 has_torch = find_spec("torch") is not None
 if has_torch:
     import torch
+    import torch.nn.functional as F
     from torch import nn
 
     from examples.linear import BIAS, WEIGHT, make_model
@@ -357,23 +358,23 @@ class TestCompile(unittest.TestCase):
             velta.compile(self.model, (self.x,))
 
     def test_names_unsupported_layer(self):
-        self.model.append(nn.Sigmoid())
-        with self.assertRaisesRegex(NotImplementedError, "layer 2.*Sigmoid"):
+        self.model.append(nn.ELU())
+        with self.assertRaisesRegex(NotImplementedError, "layer 2.*ELU"):
             velta.compile(self.model, (self.x,))
 
     def test_names_unsupported_nested_layer(self):
         model = nn.Sequential()
-        model.add_module("head", nn.Sequential(nn.ReLU(), nn.Sigmoid()))
-        with self.assertRaisesRegex(NotImplementedError, r"layer head\.1.*Sigmoid"):
+        model.add_module("head", nn.Sequential(nn.ReLU(), nn.ELU()))
+        with self.assertRaisesRegex(NotImplementedError, r"layer head\.1.*ELU"):
             velta.compile(model, (self.x,))
 
     def test_rejects_custom_block(self):
-        class SigmoidBlock(nn.Sequential):
+        class CustomBlock(nn.Sequential):
             def forward(self, x):
-                return super().forward(x).sigmoid()
+                return F.elu(super().forward(x))
 
-        with self.assertRaisesRegex(NotImplementedError, "layer 0.*SigmoidBlock"):
-            velta.compile(nn.Sequential(SigmoidBlock(nn.ReLU())), (self.x,))
+        with self.assertRaisesRegex(NotImplementedError, "layer 0.*CustomBlock"):
+            velta.compile(nn.Sequential(CustomBlock(nn.ReLU())), (self.x,))
 
     def test_rejects_custom_calls(self):
         for method in ("forward", "_call_impl", "_compiled_call_impl"):
@@ -434,6 +435,89 @@ class TestActivationsAndNorms(unittest.TestCase):
                     actual, model(x), equal_nan=True, atol=1e-7, rtol=1e-6
                 )
                 self.assertTrue(actual.signbit()[0, 0])
+
+    def test_scalar_sub_div_sigmoid_clamp(self):
+        class MathBlock(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.sig = nn.Sigmoid()
+
+            def forward(self, x, y):
+                z = (2.0 * x + 1.0) - (y / 4.0)
+                z = (0.5 - z) - 0.25
+                a = self.sig(z) + torch.sigmoid(x) + F.sigmoid(y) + x.sigmoid()
+                b = (
+                    torch.clamp(z, min=-1.5, max=2.0)
+                    + z.clamp(min=0.0)
+                    + z.clamp(max=1.0)
+                )
+                c = z.clamp(0.0, 6.0)
+                return a + b + c
+
+        model = MathBlock().eval()
+        torch.manual_seed(0)
+        x = torch.randn(1, 3, 5)
+        y = torch.randn(1, 3, 5)
+        for arith, tol in (("float32", 1e-5), ("bf16-int8", 5e-2)):
+            with self.subTest(arithmetic=arith):
+                p = velta.compile(model, (x, y), arithmetic=arith)
+                actual = p(x, y)
+                expected = model(x, y)
+                torch.testing.assert_close(actual, expected, atol=tol, rtol=tol)
+
+        # Clamp preserves -inf, +inf, and NaN identically to PyTorch.
+        class ClampEdge(nn.Module):
+            def forward(self, x):
+                return x.clamp(-1.0, 2.0)
+
+        edge = torch.tensor([[-torch.inf, -3.0, 0.0, 1.5, 9.0, torch.inf, torch.nan]])
+        actual_edge = velta.compile(ClampEdge().eval(), (edge,))(edge)
+        torch.testing.assert_close(
+            actual_edge, ClampEdge()(edge), equal_nan=True, atol=1e-6, rtol=0
+        )
+
+        # Zero divisor or tensor division rejects cleanly.
+        class ZeroDiv(nn.Module):
+            def forward(self, x):
+                return x / 0.0
+
+        class TensorDiv(nn.Module):
+            def forward(self, x, y):
+                return x / y
+
+        with self.assertRaises(ValueError):
+            velta.compile(ZeroDiv(), (x,))
+        with self.assertRaises(NotImplementedError):
+            velta.compile(TensorDiv(), (x, y))
+
+    def test_conv1d_and_groupnorm(self):
+        class TemporalBlock(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.conv1 = nn.Conv1d(4, 8, kernel_size=3, padding=1)
+                self.gn1 = nn.GroupNorm(2, 8)
+                self.dw = nn.Conv1d(8, 8, kernel_size=3, stride=2, padding=1, groups=8)
+                self.gn2 = nn.GroupNorm(4, 8, affine=False)
+                self.same = nn.Conv1d(8, 6, kernel_size=4, padding="same", bias=False)
+
+            def forward(self, x):
+                x = F.silu(self.gn1(self.conv1(x)))
+                x = F.relu(self.gn2(self.dw(x)))
+                return self.same(x)
+
+        torch.manual_seed(1)
+        model = TemporalBlock().eval()
+        x = torch.randn(1, 4, 16)
+        for arith, tol in (("float32", 1e-5), ("bf16-int8", 5e-2)):
+            with self.subTest(arithmetic=arith):
+                p = velta.compile(model, (x,), arithmetic=arith)
+                torch.testing.assert_close(p(x), model(x), atol=tol, rtol=tol)
+
+        # GroupNorm on 2D feature maps as well.
+        gn2d = nn.Sequential(nn.Conv2d(3, 8, 3, padding=1), nn.GroupNorm(2, 8)).eval()
+        img = torch.randn(1, 3, 6, 6)
+        p2d = velta.compile(gn2d, (img,))
+        torch.testing.assert_close(p2d(img), gn2d(img), atol=1e-5, rtol=1e-5)
 
     def test_normalization(self):
         x = torch.tensor([[[0.0, 1e-4, 2e-4], [-1.0, 2.0, 3.0]]])

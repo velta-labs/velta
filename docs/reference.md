@@ -60,14 +60,14 @@ For single-input models, you can also pass a layer list as accepted by `x.sequen
 | Operation | Contract and limits |
 |---|---|
 | Linear | Applied on the last axis at every leading position |
-| Conv2d | Zero padding; `groups` divides input and output channels (includes depthwise) |
+| Conv2d, Conv1d | Zero padding; `groups` divides input and output channels (includes depthwise). PyTorch `Conv1d` lowers to `(1, K)` `Conv2d` |
 | BatchNorm2d | Folded into an immediately preceding Conv2d (eval mode with running stats) in float64, rounded to float32 before quantization. Branching off pre-BN Conv2d requires separate convs |
 | MaxPool2d | Stride defaults to kernel; padding ≤ `kernel // 2` per side; no `ceil_mode` or indices; padding never wins; NaNs propagate |
 | Global average | Mean over spatial axes `(2, 3)`, optional `keepdim=True` |
-| LayerNorm, RMSNorm | Last axis only; optional weight; bias on LayerNorm only |
-| ReLU, ReLU6, SiLU, Mish, Tanh, GELU | GELU supports `approximate="none"` (erf) and `"tanh"` |
+| LayerNorm, RMSNorm, GroupNorm | Last axis for LayerNorm/RMSNorm; PyTorch `GroupNorm` lowers to `Reshape -> LayerNorm -> Reshape` + affine |
+| ReLU, ReLU6, SiLU, Mish, Tanh, GELU, Sigmoid, Clamp | GELU supports `approximate="none"` (erf) and `"tanh"`. PyTorch `Sigmoid` lowers via `0.5 * tanh(0.5 * x) + 0.5`; `clamp(min, max)` supports finite scalar bounds |
 | Dropout | Eval mode only, Python float `p` in `[0, 1]`; omitted from graph |
-| `+`, `*`, unary `-` | Float tensors (including frozen constants), NumPy broadcasting, no scalars or `alpha` |
+| `+`, `-`, `*`, `/`, unary `-` | Float tensors (including frozen constants), NumPy broadcasting; PyTorch accepts finite float/int scalars on `+`, `-`, `*`, and nonzero scalar divisors on `/` (no `alpha`) |
 | `<=` | Matching `float32`, `int32`, or `bool` tensors, broadcast to `bool` |
 | Reshape, flatten | At most one `-1` dim; flatten merges axes `1..-1` |
 | Permute, transpose, unsqueeze, cat | Batch axis stays first; `cat` joins ≥ 2 tensors on a non-batch axis |
@@ -301,5 +301,7 @@ Inputs start live together; buffers stay live through their last read and output
 | `DEV=CPU python -m examples.decoder_tinygrad DIR 1 2 3 --generate 8` | [tinygrad decoder generation](../examples/decoder_tinygrad.py) using the PyTorch loader |
 | `python -m examples.fetch_reach` | [Trained FetchReach actor](../examples/fetch_reach.py) on two targets (pinned DDPG download); optional `--tinygrad` |
 | `python -m examples.fetch_reach_rollout` | [50-step FetchReach rollouts](../examples/fetch_reach_rollout.py) with Gymnasium Robotics (`--tinygrad`, `--seed`, `--episodes`) |
+| `make -C examples cpp_minimal` | [Standalone C++17 runner](../examples/cpp_minimal.cpp) linking `libvelta` directly |
+| `colcon build --paths examples/ros2_velta_node` | [ROS 2 C++17 policy node](../examples/ros2_velta_node/README.md) with zero-allocation control loop |
 
 On `fetch_reach_rollout --seed 539 --episodes 2`, `bf16-int8` matches PyTorch on 99/100 step flags while both reach 2/2 final goals.

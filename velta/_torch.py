@@ -1,5 +1,6 @@
 """Trace a PyTorch module into a static value graph."""
 
+import math
 import operator
 import re
 import traceback
@@ -15,6 +16,7 @@ from ._ir import (
     Attention,
     Concat,
     Input,
+    Norm,
     Operation,
     Param,
     Permute,
@@ -113,6 +115,16 @@ class _Proxy(fx.Proxy):
     def __imul__(self, other):
         return self.tracer.create_proxy(
             "call_function", operator.imul, (self, other), {}
+        )
+
+    def __isub__(self, other):
+        return self.tracer.create_proxy(
+            "call_function", operator.isub, (self, other), {}
+        )
+
+    def __itruediv__(self, other):
+        return self.tracer.create_proxy(
+            "call_function", operator.itruediv, (self, other), {}
         )
 
 
@@ -253,10 +265,36 @@ _BINARY = {
     torch.add: "add",
     "add": "add",
     operator.iadd: "add",
+    operator.sub: "sub",
+    torch.sub: "sub",
+    "sub": "sub",
+    operator.isub: "sub",
     operator.mul: "mul",
     torch.mul: "mul",
+    "mul": "mul",
     operator.imul: "mul",
+    operator.truediv: "div",
+    torch.div: "div",
+    "div": "div",
+    operator.itruediv: "div",
 }
+
+
+def _is_scalar(value) -> bool:
+    return type(value) in (int, float)
+
+
+def _clamp_bounds(min=None, max=None):
+    if min is None and max is None:
+        raise NotImplementedError("clamp needs at least one of min or max")
+    for bound, label in ((min, "min"), (max, "max")):
+        if bound is not None and (not _is_scalar(bound) or not math.isfinite(bound)):
+            raise NotImplementedError(f"clamp requires a finite scalar {label}")
+    lo = None if min is None else float(min)
+    hi = None if max is None else float(max)
+    if lo is not None and hi is not None and lo > hi:
+        raise ValueError(f"clamp min ({lo}) must be <= max ({hi})")
+    return lo, hi
 
 
 def _normalize(target, input, *args, **kwargs):
@@ -281,8 +319,10 @@ def _normalize(target, input, *args, **kwargs):
         if not args and "other" in kwargs:
             args = (kwargs.pop("other"),)
         if len(args) != 1 or kwargs:
-            raise NotImplementedError("Expected two tensors without extra arguments")
+            raise NotImplementedError("Expected two operands without extra arguments")
         return _BINARY[target], (input, args[0])
+    if target in (torch.clamp, "clamp", torch.clip, "clip"):
+        return ("clamp", _clamp_bounds(*args, **kwargs)), (input,)
     if not args and not kwargs:
         if target in (torch.neg, operator.neg, "neg"):
             return "neg", (input,)
@@ -290,6 +330,8 @@ def _normalize(target, input, *args, **kwargs):
             return "relu", (input,)
         if target in (torch.tanh, F.tanh, "tanh"):
             return "tanh", (input,)
+        if target in (torch.sigmoid, F.sigmoid, "sigmoid"):
+            return "sigmoid", (input,)
     if target in (torch.flatten, "flatten"):
         # torch.flatten defaults to axis 0, unlike nn.Flatten.
         if not args and "start_dim" not in kwargs:
@@ -421,7 +463,18 @@ def _call(target, args, kwargs):
             layer, args = _normalize(target, *args, **kwargs)
     except TypeError as exc:
         raise NotImplementedError(f"Unsupported arguments: {exc}") from exc
-    if not args or not all(isinstance(arg, fx.Node) for arg in args):
+    if not args:
+        raise NotImplementedError("Expected tensor operands")
+    if layer in ("add", "mul", "sub", "div"):
+        a, b = args
+        if isinstance(a, fx.Node) and isinstance(b, fx.Node):
+            return layer, args
+        if (isinstance(a, fx.Node) and _is_scalar(b)) or (
+            _is_scalar(a) and isinstance(b, fx.Node)
+        ):
+            return layer, args
+        raise NotImplementedError("Expected tensor operands")
+    if not all(isinstance(arg, fx.Node) for arg in args):
         raise NotImplementedError("Expected tensor operands")
     return layer, args
 
@@ -566,6 +619,220 @@ def capture(model: nn.Module, specs: tuple[Input, ...]):
                 values[node] = y
                 continue
             layer, args = _call(target, args, kwargs)
+
+            def scalar_param(val: float, label: str):
+                t = torch.tensor([float(val)], dtype=torch.float32)
+                if not math.isfinite(val) or not bool(torch.isfinite(t).item()):
+                    raise ValueError(f"{label} must be finite float32, got {val}")
+                return param(t, label)
+
+            if layer in ("add", "mul", "sub", "div") and not all(
+                isinstance(a, fx.Node) for a in args
+            ):
+                a, b = args
+                if target in (
+                    operator.iadd,
+                    operator.imul,
+                    operator.isub,
+                    operator.itruediv,
+                ) and (not isinstance(a, fx.Node) or a not in fresh):
+                    raise NotImplementedError(
+                        "Unsupported in-place update. It could change the input "
+                        "or a value with multiple users"
+                    )
+                if layer == "div":
+                    if not isinstance(a, fx.Node) or not _is_scalar(b):
+                        raise NotImplementedError(
+                            "Division only supports tensor / nonzero finite scalar"
+                        )
+                    if b == 0 or not math.isfinite(b):
+                        raise ValueError("Division by zero or non-finite scalar")
+                    y = emit("mul", value(a), scalar_param(1.0 / b, f"{name} inv"))
+                elif layer == "sub":
+                    if isinstance(a, fx.Node):
+                        y = emit(
+                            "add", value(a), scalar_param(-float(b), f"{name} rhs")
+                        )
+                    else:
+                        y = emit(
+                            "add",
+                            scalar_param(float(a), f"{name} lhs"),
+                            emit("neg", value(b)),
+                        )
+                else:
+                    lhs = (
+                        value(a)
+                        if isinstance(a, fx.Node)
+                        else scalar_param(float(a), f"{name} lhs")
+                    )
+                    rhs = (
+                        value(b)
+                        if isinstance(b, fx.Node)
+                        else scalar_param(float(b), f"{name} rhs")
+                    )
+                    y = emit(layer, lhs, rhs)
+                if len(node.users) == 1:
+                    fresh.add(node)
+                values[node] = y
+                continue
+
+            if layer == "div":
+                raise NotImplementedError(
+                    "Division only supports tensor / nonzero finite scalar"
+                )
+            if layer == "sub":
+                x_arg, y_arg = args
+                if target is operator.isub and x_arg not in fresh:
+                    raise NotImplementedError(
+                        "Unsupported in-place update. It could change the input "
+                        "or a value with multiple users"
+                    )
+                lhs, rhs = value(x_arg), value(y_arg)
+                out_id = emit("add", lhs, emit("neg", rhs))
+                if target is operator.isub and shapes[lhs] != shapes[out_id]:
+                    raise ValueError("In-place update cannot broadcast its destination")
+                if len(node.users) == 1:
+                    fresh.add(node)
+                values[node] = out_id
+                continue
+            if layer == "sigmoid" or type(layer) is nn.Sigmoid:
+                x_id = value(args[0])
+                half = scalar_param(0.5, f"{name} half")
+                y = emit("mul", x_id, half)
+                y = emit("tanh", y)
+                y = emit("mul", y, half)
+                y = emit("add", y, half)
+                if len(node.users) == 1:
+                    fresh.add(node)
+                values[node] = y
+                continue
+            if isinstance(layer, tuple) and layer[0] == "clamp":
+                lo, hi = layer[1]
+                y = value(args[0])
+                if lo == 0.0 and hi == 6.0:
+                    y = emit("relu6", y)
+                else:
+                    if lo is not None:
+                        if lo == 0.0:
+                            y = emit("relu", y)
+                        else:
+                            y = emit(
+                                "add",
+                                emit(
+                                    "relu",
+                                    emit(
+                                        "add", y, scalar_param(-lo, f"{name} neg_min")
+                                    ),
+                                ),
+                                scalar_param(lo, f"{name} min"),
+                            )
+                    if hi is not None:
+                        c_hi = scalar_param(hi, f"{name} max")
+                        y = emit(
+                            "add",
+                            c_hi,
+                            emit(
+                                "neg", emit("relu", emit("add", c_hi, emit("neg", y)))
+                            ),
+                        )
+                if len(node.users) == 1:
+                    fresh.add(node)
+                values[node] = y
+                continue
+            if type(layer) is nn.Conv1d:
+                if layer.padding_mode != "zeros" or layer.dilation != (1,):
+                    raise ValueError(f"{name} requires zero padding and dilation 1")
+                x_id = value(args[0])
+                in_shape = shapes[x_id]
+                if len(in_shape) != 3 or in_shape[0] != 1:
+                    raise ValueError(f"{name} expects (1, C, T) input, got {in_shape}")
+                channels, remainder = divmod(layer.in_channels, layer.groups)
+                if remainder:
+                    raise ValueError(f"{name} groups must divide input channels")
+                stride = layer.stride[0]
+                kernel = layer.kernel_size[0]
+                if stride < 1 or kernel < 1:
+                    raise ValueError(f"{name} kernel and stride must be positive")
+                if layer.padding == "valid":
+                    pad_l = pad_r = 0
+                elif layer.padding == "same":
+                    if stride != 1:
+                        raise ValueError(f"{name} padding='same' requires stride 1")
+                    pad_l = (kernel - 1) // 2
+                    pad_r = (kernel - 1) - pad_l
+                elif isinstance(layer.padding, tuple) and len(layer.padding) == 1:
+                    pad_l = pad_r = layer.padding[0]
+                    if pad_l < 0:
+                        raise ValueError(f"{name} padding must be non-negative")
+                else:
+                    raise ValueError(f"Unsupported {name} padding {layer.padding!r}")
+                w_arr = parameter(layer.weight, f"{name} weight")
+                expected_w = (layer.out_channels, channels, kernel)
+                if w_arr.shape != expected_w:
+                    raise ValueError(
+                        f"Expected {name} weight shape {expected_w}, got {w_arr.shape}"
+                    )
+                b_arr = parameter(layer.bias, f"{name} bias")
+                y = emit(Reshape((1, layer.in_channels, 1, in_shape[2])), x_id)
+                y = emit(
+                    Projection(
+                        w_arr[:, :, None, :],
+                        b_arr,
+                        (1, stride),
+                        (0, 0, pad_l, pad_r),
+                        layer.groups,
+                    ),
+                    y,
+                )
+                y = emit(Reshape((1, layer.out_channels, -1)), y)
+                if len(node.users) == 1:
+                    fresh.add(node)
+                values[node] = y
+                continue
+            if type(layer) is nn.GroupNorm:
+                x_id = value(args[0])
+                in_shape = shapes[x_id]
+                if (
+                    len(in_shape) < 2
+                    or in_shape[0] != 1
+                    or in_shape[1] != layer.num_channels
+                ):
+                    raise ValueError(
+                        f"{name} expects (1, {layer.num_channels}, ...) input, got {in_shape}"
+                    )
+                if layer.num_channels % layer.num_groups:
+                    raise ValueError(f"{name} num_groups must divide num_channels")
+                group_width = (layer.num_channels // layer.num_groups) * math.prod(
+                    in_shape[2:]
+                )
+                y = emit(Reshape((1, layer.num_groups, group_width)), x_id)
+                y = emit(
+                    Norm("layernorm", float(layer.eps), None, None, group_width), y
+                )
+                y = emit(Reshape(in_shape), y)
+                if layer.affine:
+                    view = (1, layer.num_channels) + (1,) * (len(in_shape) - 2)
+                    if layer.weight is not None:
+                        _check_tensor(layer.weight, f"{name} weight")
+                        y = emit(
+                            "mul",
+                            y,
+                            param(
+                                layer.weight.detach().reshape(view), f"{name} weight"
+                            ),
+                        )
+                    if layer.bias is not None:
+                        _check_tensor(layer.bias, f"{name} bias")
+                        y = emit(
+                            "add",
+                            y,
+                            param(layer.bias.detach().reshape(view), f"{name} bias"),
+                        )
+                if len(node.users) == 1:
+                    fresh.add(node)
+                values[node] = y
+                continue
+
             inputs = tuple(value(arg) for arg in args)
             x = args[0]
             if target in (operator.iadd, operator.imul) and x not in fresh:

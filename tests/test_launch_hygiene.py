@@ -52,6 +52,7 @@ class TestLaunchHygiene(unittest.TestCase):
             *ROOT.glob("docs/*.md"),
             ROOT / "bench/README.md",
             ROOT / "packaging/cuda/README.md",
+            ROOT / "examples/ros2_velta_node/README.md",
         ]
         for doc in documents:
             links = re.findall(

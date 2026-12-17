@@ -226,7 +226,7 @@ class TestGraph(unittest.TestCase):
         hooked.register_forward_hook(lambda *args: None)
         for model, error in (
             (Scale(), "get_attr.*scale"),
-            (Apply(lambda x: 2 * x), "mul.*tensor"),
+            (Apply(lambda x: x / x), "div.*scalar"),
             (Apply(lambda x: torch.add(x, x, alpha=1)), "add.*arguments"),
             (Apply(lambda x: torch.tanh(x, out=x)), "tanh.*arguments"),
             (Apply(lambda x: F.relu(x.tanh(), inplace=x)), "relu.*constant inplace"),
