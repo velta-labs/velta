@@ -327,8 +327,8 @@ class TestCompile(unittest.TestCase):
         run = velta.compile(self.model, (self.x,))
         with self.assertRaisesRegex(ValueError, "input.*dense.*sparse"):
             run(self.x.to_sparse())
-        with self.assertRaisesRegex(ValueError, "layer 0.*weight.*float32.*bfloat16"):
-            velta.compile(self.model.bfloat16(), (self.x,))
+        with self.assertRaisesRegex(ValueError, "layer 0.*weight.*float32.*float64"):
+            velta.compile(self.model.double(), (self.x,))
 
     def test_rejects_tensor_subclasses(self):
         class NegatedLinear(torch.Tensor):
@@ -610,6 +610,53 @@ class TestActivationsAndNorms(unittest.TestCase):
 
         with self.assertRaises(NotImplementedError):
             velta.compile(Bicubic(), (img,))
+
+    def test_half_checkpoints_pad_convtranspose1d_and_softmax(self):
+        # 1. Half-precision (fp16 / bf16) frozen checkpoints upcast cleanly.
+        torch.manual_seed(0)
+        mlp = nn.Sequential(nn.Linear(4, 6), nn.SiLU(), nn.Linear(6, 3)).eval()
+        x = torch.randn(1, 4)
+        for dtype in (torch.float16, torch.bfloat16):
+            half_m = nn.Sequential(nn.Linear(4, 6), nn.SiLU(), nn.Linear(6, 3)).eval()
+            half_m.load_state_dict(mlp.state_dict())
+            half_m = half_m.to(dtype)
+            expected = half_m.float()(x)
+            half_m = half_m.to(dtype)
+            p = velta.compile(half_m, (x,), arithmetic="float32")
+            torch.testing.assert_close(p(x), expected, atol=1e-5, rtol=1e-5)
+
+        # 2. ConvTranspose1d (standard, grouped, output_padding), F.pad, and Softmax.
+        class Decoder1D(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.up1 = nn.ConvTranspose1d(4, 6, kernel_size=4, stride=2, padding=1)
+                self.up2 = nn.ConvTranspose1d(
+                    6,
+                    6,
+                    kernel_size=3,
+                    stride=2,
+                    padding=1,
+                    output_padding=1,
+                    groups=2,
+                )
+                self.sm = nn.Softmax(dim=-1)
+
+            def forward(self, x):
+                y = F.silu(self.up1(x))
+                y = F.pad(y, (1, 2, 0, 0), mode="constant", value=0.25)
+                y = F.pad(y, (-1, -2), mode="constant")
+                y = self.up2(y)
+                a = self.sm(y)
+                b = F.softmax(y, dim=-1)
+                return a + b
+
+        torch.manual_seed(7)
+        dec = Decoder1D().eval()
+        seq = torch.randn(1, 4, 8)
+        for arith, tol in (("float32", 1e-5), ("bf16-int8", 5e-2)):
+            with self.subTest(arithmetic=arith):
+                p = velta.compile(dec, (seq,), arithmetic=arith)
+                torch.testing.assert_close(p(seq), dec(seq), atol=tol, rtol=tol)
 
     def test_normalization(self):
         x = torch.tensor([[[0.0, 1e-4, 2e-4], [-1.0, 2.0, 3.0]]])

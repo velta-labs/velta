@@ -50,10 +50,14 @@ def _check_tensor(tensor: Tensor, name: str, *, operand=False) -> None:
     allowed = (
         (torch.float32, torch.int32, torch.int64, torch.bool)
         if operand
-        else (torch.float32,)
+        else (torch.float32, torch.float16, torch.bfloat16)
     )
     if tensor.dtype not in allowed:
-        expected = "float32, bool, int32 or int64" if operand else "float32"
+        expected = (
+            "float32, bool, int32 or int64"
+            if operand
+            else "float32, float16 or bfloat16"
+        )
         raise ValueError(f"{name} must be {expected}, got {tensor.dtype}")
     if tensor.is_nested or tensor.layout != torch.strided:
         layout = "a nested tensor" if tensor.is_nested else tensor.layout
@@ -66,6 +70,8 @@ def read(x: Tensor, name="input", *, operand=True) -> np.ndarray:
 
 
 def _to_numpy(x, name):
+    if x.dtype in (torch.float16, torch.bfloat16):
+        x = x.detach().to(torch.float32)
     a = x.numpy(force=True)
     if a.dtype == np.int64:
         if a.size and (a.min() < -(2**31) or a.max() >= 2**31):
@@ -471,6 +477,16 @@ def _interpolate_fn(
     ), (input,)
 
 
+def _pad_fn(input, pad, mode="constant", value=None):
+    return ("f_pad", (pad, mode, value)), (input,)
+
+
+def _softmax_fn(input, dim=None, _stacklevel=3, dtype=None):
+    if dtype is not None:
+        raise NotImplementedError("softmax does not support dtype override")
+    return ("f_softmax", dim), (input,)
+
+
 def _call(target, args, kwargs):
     try:
         if target is F.scaled_dot_product_attention:
@@ -485,6 +501,10 @@ def _call(target, args, kwargs):
             layer, args = _group_norm_fn(*args, **kwargs)
         elif target is F.interpolate:
             layer, args = _interpolate_fn(*args, **kwargs)
+        elif target is F.pad:
+            layer, args = _pad_fn(*args, **kwargs)
+        elif target in (F.softmax, torch.softmax, "softmax"):
+            layer, args = _softmax_fn(*args, **kwargs)
         elif target in ("unsqueeze", torch.unsqueeze):
             layer, args = _unsqueeze(*args, **kwargs)
         elif target in ("transpose", torch.transpose):
@@ -1188,6 +1208,198 @@ def capture(model: nn.Module, specs: tuple[Input, ...]):
                             Projection(_resize_1d(in_sp[0], out_sp[0], sf0), None), y
                         )
                         y = emit(Permute((0, 1, 3, 2)), y)
+                if len(node.users) == 1:
+                    fresh.add(node)
+                values[node] = y
+                continue
+            if type(layer) is nn.ConvTranspose1d:
+                if layer.padding_mode != "zeros" or layer.dilation != (1,):
+                    raise ValueError(f"{name} requires zero padding and dilation 1")
+                stride = layer.stride[0]
+                kernel = layer.kernel_size[0]
+                pad = layer.padding[0]
+                out_pad = layer.output_padding[0]
+                groups = layer.groups
+                if (
+                    stride < 1
+                    or kernel < 1
+                    or pad < 0
+                    or out_pad < 0
+                    or out_pad >= stride
+                ):
+                    raise ValueError(f"Unsupported {name} geometry")
+                x_id = value(args[0])
+                in_shape = shapes[x_id]
+                if (
+                    len(in_shape) != 3
+                    or in_shape[0] != 1
+                    or in_shape[1] != layer.in_channels
+                ):
+                    raise ValueError(
+                        f"{name} expects (1, {layer.in_channels}, T) input, got {in_shape}"
+                    )
+                t_in = in_shape[2]
+                out_len = (t_in - 1) * stride - 2 * pad + kernel + out_pad
+                if out_len < 1:
+                    raise ValueError(
+                        f"{name} output length must be positive, got {out_len}"
+                    )
+                c_in_g, rem_i = divmod(layer.in_channels, groups)
+                c_out_g, rem_o = divmod(layer.out_channels, groups)
+                if rem_i or rem_o:
+                    raise ValueError(
+                        f"{name} groups must divide input and output channels"
+                    )
+                w_arr = parameter(layer.weight, f"{name} weight")
+                expected_w = (layer.in_channels, c_out_g, kernel)
+                if w_arr.shape != expected_w:
+                    raise ValueError(
+                        f"Expected {name} weight shape {expected_w}, got {w_arr.shape}"
+                    )
+                b_arr = parameter(layer.bias, f"{name} bias")
+                k_max = (kernel + stride - 1) // stride
+                w_poly = np.zeros(
+                    (groups, stride, c_out_g, c_in_g, k_max), dtype=np.float32
+                )
+                w_grp = w_arr.reshape(groups, c_in_g, c_out_g, kernel)
+                for r in range(stride):
+                    for j in range(k_max):
+                        k_idx = j * stride + r
+                        if k_idx < kernel:
+                            q = (k_max - 1) - j
+                            w_poly[:, r, :, :, q] = np.transpose(
+                                w_grp[:, :, :, k_idx], (0, 2, 1)
+                            )
+                w_conv = w_poly.reshape(groups * stride * c_out_g, c_in_g, 1, k_max)
+                m_len = t_in + k_max - 1
+                y = emit(Reshape((1, layer.in_channels, 1, t_in)), x_id)
+                y = emit(
+                    Projection(
+                        w_conv,
+                        None,
+                        (1, 1),
+                        (0, 0, k_max - 1, k_max - 1),
+                        groups,
+                    ),
+                    y,
+                )
+                y = emit(Reshape((1, groups, stride, c_out_g, m_len)), y)
+                y = emit(Permute((0, 1, 3, 4, 2)), y)
+                y = emit(Reshape((1, layer.out_channels, m_len * stride)), y)
+                if pad > 0 or pad + out_len < m_len * stride:
+                    for cut in basic_index(
+                        (slice(None), slice(None), slice(pad, pad + out_len)),
+                        shapes[y],
+                    ):
+                        y = emit(cut, y)
+                if b_arr is not None:
+                    y = emit(
+                        "add",
+                        y,
+                        param(
+                            torch.from_numpy(b_arr.reshape(1, layer.out_channels, 1)),
+                            f"{name} bias",
+                        ),
+                    )
+                if len(node.users) == 1:
+                    fresh.add(node)
+                values[node] = y
+                continue
+            if isinstance(layer, tuple) and layer[0] == "f_pad":
+                pad_spec, mode, pad_val = layer[1]
+                if mode != "constant":
+                    raise NotImplementedError(f"{name} only supports mode='constant'")
+                if not isinstance(pad_spec, (tuple, list)) or len(pad_spec) % 2:
+                    raise ValueError(f"{name} pad must have even length")
+                if any(type(p) is not int for p in pad_spec):
+                    raise ValueError(f"{name} pad widths must be ints")
+                fill = 0.0 if pad_val is None else float(pad_val)
+                if not math.isfinite(fill):
+                    raise ValueError(f"{name} pad value must be finite")
+                y = value(args[0])
+                in_shape = shapes[y]
+                n_axes = len(pad_spec) // 2
+                if n_axes >= len(in_shape):
+                    raise NotImplementedError(f"{name} cannot pad the batch axis")
+                for pair_idx in range(n_axes):
+                    axis = len(in_shape) - 1 - pair_idx
+                    pl = pad_spec[2 * pair_idx]
+                    pr = pad_spec[2 * pair_idx + 1]
+                    cur_shape = shapes[y]
+                    cur_len = cur_shape[axis]
+                    start = -pl if pl < 0 else 0
+                    stop = cur_len + pr if pr < 0 else cur_len
+                    if stop <= start:
+                        raise ValueError(f"{name} crop leaves empty axis {axis}")
+                    if start > 0 or stop < cur_len:
+                        idx = [slice(None)] * len(cur_shape)
+                        idx[axis] = slice(start, stop)
+                        for cut in basic_index(tuple(idx), cur_shape):
+                            y = emit(cut, y)
+                        cur_shape = shapes[y]
+                    parts = []
+                    if pl > 0:
+                        ps = list(cur_shape)
+                        ps[axis] = pl
+                        parts.append(
+                            param(
+                                torch.full(ps, fill, dtype=torch.float32),
+                                f"{name} pad_l_{axis}",
+                            )
+                        )
+                    parts.append(y)
+                    if pr > 0:
+                        ps = list(cur_shape)
+                        ps[axis] = pr
+                        parts.append(
+                            param(
+                                torch.full(ps, fill, dtype=torch.float32),
+                                f"{name} pad_r_{axis}",
+                            )
+                        )
+                    if len(parts) > 1:
+                        y = emit(Concat(axis), *parts)
+                if len(node.users) == 1:
+                    fresh.add(node)
+                values[node] = y
+                continue
+            if type(layer) is nn.Softmax or (
+                isinstance(layer, tuple) and layer[0] == "f_softmax"
+            ):
+                dim = layer.dim if type(layer) is nn.Softmax else layer[1]
+                x_id = value(args[0])
+                in_shape = shapes[x_id]
+                if dim is None:
+                    raise NotImplementedError(f"{name} requires an explicit dim")
+                if type(dim) is not int:
+                    raise ValueError(f"{name} dim must be an int")
+                if dim < 0:
+                    dim += len(in_shape)
+                if dim != len(in_shape) - 1:
+                    raise NotImplementedError(
+                        f"{name} only supports normalizing the last axis"
+                    )
+                s_len = in_shape[-1]
+                m_rows = math.prod(in_shape[:-1])
+                if m_rows < 1 or s_len < 1:
+                    raise ValueError(f"{name} requires non-empty input, got {in_shape}")
+                if m_rows * s_len * s_len > 1048576:
+                    raise NotImplementedError(
+                        f"{name} lowering exceeds size limit (M*S*S={m_rows * s_len * s_len} > 1048576)"
+                    )
+                q_t = param(
+                    torch.ones((1, m_rows, 1, 1), dtype=torch.float32), f"{name} q"
+                )
+                k_t = emit(Reshape((1, m_rows, s_len, 1)), x_id)
+                v_t = param(
+                    torch.eye(s_len, dtype=torch.float32)
+                    .reshape(1, 1, s_len, s_len)
+                    .expand(1, m_rows, s_len, s_len)
+                    .contiguous(),
+                    f"{name} v",
+                )
+                y = emit(Attention(scale=1.0), q_t, k_t, v_t)
+                y = emit(Reshape(in_shape), y)
                 if len(node.users) == 1:
                     fresh.add(node)
                 values[node] = y
