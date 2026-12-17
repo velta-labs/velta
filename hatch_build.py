@@ -41,14 +41,9 @@ class NativeBuildHook(BuildHookInterface):
         cflags = "CFLAGS=-O3" if darwin else "CFLAGS=-O3 -s"
         targets = [library, "velta-run-shared"]
         portable = darwin and os.getenv("VELTA_PORTABLE_WHEEL") == "1"
-        # Compilers without OpenMP run serially. Portable macOS wheels always do.
-        attempts = (["OPENMP="],) if portable else ([], ["OPENMP="])
-        for flags in attempts:
-            make = ["make", "-C", str(runtime), cflags, *flags, *targets]
-            result = subprocess.run(make, env=env, capture_output=True, text=True)
-            if result.returncode == 0:
-                break
-        else:
+        make = ["make", "-C", str(runtime), cflags, *targets]
+        result = subprocess.run(make, env=env, capture_output=True, text=True)
+        if result.returncode != 0:
             raise RuntimeError(f"Cannot build the native runtime:\n{result.stderr}")
         build_data["force_include"].update(
             {

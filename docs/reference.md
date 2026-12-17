@@ -125,13 +125,12 @@ Omitted options choose safe defaults; explicit options are always honored or rej
 
 Platform wheels bundle `libvelta.so.1` (`libvelta.1.dylib` on macOS) and `velta-run` in `velta/_lib/`, putting `velta-run` on `PATH`. Set `VELTA_LIB` to load an explicit library path.
 
-- **Source checkouts:** run `make -C runtime` before using the native backend.
-- **macOS OpenMP:** `runtime/Makefile` uses Homebrew `libomp` (`/opt/homebrew/opt/libomp` or `/usr/local/opt/libomp`) when installed, otherwise builds serially. Pass `OPENMP=` (`make -C runtime clean && make -C runtime OPENMP=`) for a serial build with zero Homebrew dependency.
-- **Portable macOS wheels:** `VELTA_PORTABLE_WHEEL=1 uv build --wheel` builds serial `libvelta.1.dylib` plus `libvelta_metal.dylib` targeting macOS 15.0 (`MACOSX_DEPLOYMENT_TARGET=15.0`). Set `VELTA_BUILD_METAL=0` to omit Metal, or `VELTA_BUILD_NATIVE=0` for a pure-Python wheel.
+- **Source checkouts:** run `make -C runtime` before using the native backend. Multi-threading uses a built-in C11 POSIX `pthread` worker pool with zero OpenMP (`libgomp`/`libomp`) dependencies.
+- **Portable macOS wheels:** `VELTA_PORTABLE_WHEEL=1 uv build --wheel` builds multi-threaded `libvelta.1.dylib` plus `libvelta_metal.dylib` targeting macOS 15.0 (`MACOSX_DEPLOYMENT_TARGET=15.0`). Set `VELTA_BUILD_METAL=0` to omit Metal, or `VELTA_BUILD_NATIVE=0` for a pure-Python wheel.
 
 ### Optional GPU plugins
 
-**NVIDIA CUDA (`libvelta_cuda.so`).** CPU builds never link CUDA. Build from source with `make -C kernels/cuda` (requires CUDA toolkit; targets `sm_86` and `sm_87`), or package a wheel with [`packaging/cuda`](../packaging/cuda/README.md). Python auto-discovers `libvelta_cuda.so` from an installed `velta-cuda` package, beside `libvelta`, or in `kernels/cuda/`; set `VELTA_CUDA_LIB` to override. Each CUDA mode uploads weights once and replays a CUDA Graph.
+**NVIDIA CUDA (`libvelta_cuda.so`).** CPU builds never link CUDA. Build from source with `make -C kernels/cuda` (requires CUDA toolkit; targets `sm_80, sm_86, sm_87, sm_89, sm_90` plus forward-compatible `compute_90` PTX), or package a wheel with [`packaging/cuda`](../packaging/cuda/README.md). Python auto-discovers `libvelta_cuda.so` from an installed `velta-cuda` package, beside `libvelta`, or in `kernels/cuda/`; set `VELTA_CUDA_LIB` to override. Each CUDA mode uploads weights once and replays a CUDA Graph.
 
 **Apple Metal (`libvelta_metal.dylib`).** On Apple silicon with macOS 15+, build with `make -C kernels/metal` (requires Apple Clang 17+ with `#embed`, included in Command Line Tools). Shaders are embedded in the dylib and compiled on first use. Discovery checks beside `libvelta` (bundled in macOS wheels) and `kernels/metal/`; set `VELTA_METAL_LIB` to override. Exact mode matches CPU bit for bit, falling back to integer soft-float where hardware subnormal flushing could change a result; fast mode uses `simdgroup_matrix` and FlashAttention.
 

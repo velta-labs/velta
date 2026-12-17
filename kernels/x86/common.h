@@ -1,15 +1,13 @@
 #ifndef VELTA_KERNELS_X86_COMMON_H
 #define VELTA_KERNELS_X86_COMMON_H
 
+#include "../../runtime/pool.h"
 #include "x86.h"
 #include <immintrin.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-
-#ifdef _OPENMP
-#include <omp.h>
-#endif
 
 static inline __m256i x86_encode_avx2_i32(__m256 x) {
     __m256i u = _mm256_castps_si256(x);

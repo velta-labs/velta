@@ -7,28 +7,17 @@ FLAGS = $(COMMON) -ffp-contract=off
 FAST = $(COMMON) -ffp-contract=fast
 CORE_FLAGS = -DVELTA_BUILD $(ABI_FLAGS) $(KERNEL_DEFS)
 ASAN = -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
-CORE = velta.c backend.c format.c plan.c sha256.c dispatch.c kernels_ref.c
-HEADERS = $(ABI_DEPS) sha256.h
+CORE = velta.c backend.c format.c plan.c sha256.c dispatch.c pool.c kernels_ref.c
+HEADERS = $(ABI_DEPS) sha256.h pool.h
 
 SYSTEM := $(shell uname -s)
 ifeq ($(SYSTEM),Darwin)
-# Apple Clang ships without OpenMP; use Homebrew libomp when present (OPENMP= disables).
-LIBOMP_PREFIX := $(firstword $(wildcard /opt/homebrew/opt/libomp /usr/local/opt/libomp))
-ifneq ($(LIBOMP_PREFIX),)
-OPENMP ?= -Xpreprocessor -fopenmp -isystem $(LIBOMP_PREFIX)/include
-ifneq ($(strip $(OPENMP)),)
-LDLIBS += -L$(LIBOMP_PREFIX)/lib -Wl,-rpath,$(LIBOMP_PREFIX)/lib -lomp
-endif
-else
-OPENMP ?=
-endif
 ASAN_OPTS := detect_leaks=0
 LIB := libvelta.1.dylib
 LINK := libvelta.dylib
 SHARED := -dynamiclib -install_name @rpath/$(LIB)
 RPATH := @loader_path
 else
-OPENMP ?= -fopenmp
 ASAN_OPTS := detect_leaks=1
 LIB := libvelta.so.1
 LINK := libvelta.so
@@ -36,7 +25,7 @@ SHARED := -shared -Wl,-soname,$(LIB)
 RPATH := $$ORIGIN
 endif
 ifeq ($(SYSTEM),Linux)
-LDLIBS += -ldl
+LDLIBS += -ldl -lpthread
 endif
 
 # Kernels follow the compiler's target, so a cross compiler never selects host kernels.
@@ -92,10 +81,10 @@ all: $(LINK) velta-run
 
 ifneq ($(KERNEL_OBJS),)
 $(EXACT).o: $(KERNEL_DIR)/$(EXACT).c $(KERNEL_SRCS) $(HEADERS) Makefile
-	$(CC) $(CFLAGS) $(FLAGS) $(OPENMP) -fPIC $(EXACT_ARCH) -c $< -o $@
+	$(CC) $(CFLAGS) $(FLAGS) -fPIC $(EXACT_ARCH) -c $< -o $@
 
 $(FAST_NAME).o: $(KERNEL_DIR)/$(FAST_NAME).c $(KERNEL_SRCS) $(HEADERS) Makefile
-	$(CC) $(CFLAGS) $(FAST) $(OPENMP) -fPIC $(FAST_ARCH) -c $< -o $@
+	$(CC) $(CFLAGS) $(FAST) -fPIC $(FAST_ARCH) -c $< -o $@
 
 $(EXACT)_asan.o: $(KERNEL_DIR)/$(EXACT).c $(KERNEL_SRCS) $(HEADERS) Makefile
 	$(CC) $(ASAN) $(FLAGS) $(EXACT_ARCH) -c $< -o $@
@@ -104,7 +93,7 @@ $(FAST_NAME)_asan.o: $(KERNEL_DIR)/$(FAST_NAME).c $(KERNEL_SRCS) $(HEADERS) Make
 	$(CC) $(ASAN) $(FAST) $(FAST_ARCH) -c $< -o $@
 ifneq ($(EXTRA_FAST_NAME),)
 $(EXTRA_FAST_NAME).o: $(KERNEL_DIR)/$(EXTRA_FAST_NAME).c $(KERNEL_SRCS) $(HEADERS) Makefile
-	$(CC) $(CFLAGS) $(FAST) $(OPENMP) -fPIC $(EXTRA_FAST_ARCH) -c $< -o $@
+	$(CC) $(CFLAGS) $(FAST) -fPIC $(EXTRA_FAST_ARCH) -c $< -o $@
 
 $(EXTRA_FAST_NAME)_asan.o: $(KERNEL_DIR)/$(EXTRA_FAST_NAME).c $(KERNEL_SRCS) $(HEADERS) Makefile
 	$(CC) $(ASAN) $(FAST) $(EXTRA_FAST_ARCH) -c $< -o $@
@@ -112,13 +101,13 @@ endif
 endif
 
 $(LIB): $(CORE) $(KERNEL_OBJS) $(HEADERS) Makefile
-	$(CC) $(CFLAGS) $(FLAGS) $(CORE_FLAGS) $(OPENMP) -fPIC $(SHARED) $(CORE) $(KERNEL_OBJS) -lm $(LDLIBS) -o $@.$$$$ && mv $@.$$$$ $@
+	$(CC) $(CFLAGS) $(FLAGS) $(CORE_FLAGS) -fPIC $(SHARED) $(CORE) $(KERNEL_OBJS) -lm $(LDLIBS) -o $@.$$$$ && mv $@.$$$$ $@
 
 $(LINK): $(LIB)
 	ln -sf $(LIB) $@
 
 velta-run: velta_cli.c $(CORE) $(KERNEL_OBJS) $(HEADERS) Makefile
-	$(CC) $(CFLAGS) $(FLAGS) $(CORE_FLAGS) $(OPENMP) velta_cli.c $(CORE) $(KERNEL_OBJS) -lm $(LDLIBS) -o $@
+	$(CC) $(CFLAGS) $(FLAGS) $(CORE_FLAGS) velta_cli.c $(CORE) $(KERNEL_OBJS) -lm $(LDLIBS) -o $@
 
 # Wheels ship this beside libvelta rather than a second copy of the runtime.
 velta-run-shared: velta_cli.c sha256.c $(LINK) velta.h sha256.h Makefile

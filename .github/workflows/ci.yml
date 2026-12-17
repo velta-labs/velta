@@ -60,11 +60,9 @@ jobs:
         with:
           python-version: "3.12"
       - name: Test the CPU runtime and Metal plugin
-        env:
-          OPENMP: ""
         run: |
           test "$(uname -m)" = arm64
-          make -C runtime OPENMP=
+          make -C runtime
           make -C kernels/metal
           make -C runtime asan
           uv venv

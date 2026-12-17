@@ -813,22 +813,25 @@ static inline float x86_dot_f32_ordered(const float *xf, const float *wr, size_t
 }
 #endif
 
-static const char *x86_linear_m1(const kernel_call *c, const float *xf, size_t K, size_t N) {
-    const step *s = c->s;
-    const tensor *w = &s->weight;
-    tensor *y = c->out;
-    const float *scale = w->scale;
-    const float *bias = (const float *)s->bias.data;
-    size_t work = N * K;
+typedef struct {
+    const tensor *w;
+    tensor *y;
+    const float *xf;
+    const float *scale;
+    const float *bias;
+    size_t K, N;
+} x86_linear_m1_job;
 
 #ifdef VELTA_X86_FAST
-    size_t n_blocks = (N + 3) / 4;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(c->threads) if (c->threads > 1 && work >= 32768)
-#else
-    (void)work;
-#endif
-    for (size_t nb = 0; nb < n_blocks; nb++) {
+static void x86_linear_m1_fast_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const x86_linear_m1_job *j = (const x86_linear_m1_job *)arg;
+    const tensor *w = j->w;
+    tensor *y = j->y;
+    const float *xf = j->xf, *scale = j->scale, *bias = j->bias;
+    size_t K = j->K, N = j->N;
+
+    for (size_t nb = start; nb < end; nb++) {
         size_t n0 = nb * 4;
         size_t nr = N - n0 < 4 ? N - n0 : 4;
         if (nr == 4) {
@@ -946,14 +949,17 @@ static const char *x86_linear_m1(const kernel_call *c, const float *xf, size_t K
             }
         }
     }
+}
 #else
-    size_t n_blocks = (N + 31) / 32;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(c->threads) if (c->threads > 1 && work >= 65536)
-#else
-    (void)work;
-#endif
-    for (size_t nb = 0; nb < n_blocks; nb++) {
+static void x86_linear_m1_exact_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const x86_linear_m1_job *j = (const x86_linear_m1_job *)arg;
+    const tensor *w = j->w;
+    tensor *y = j->y;
+    const float *xf = j->xf, *scale = j->scale, *bias = j->bias;
+    size_t K = j->K, N = j->N;
+
+    for (size_t nb = start; nb < end; nb++) {
         size_t n0 = nb * 32;
         size_t nc = N - n0 < 32 ? N - n0 : 32;
         if (nc == 32) {
@@ -1036,30 +1042,48 @@ static const char *x86_linear_m1(const kernel_call *c, const float *xf, size_t K
                 float xv = xf[k];
                 if (w->type == Q8) {
                     const int8_t *wp = (const int8_t *)w->data + k;
-                    for (size_t j = 0; j < 32; j++) out32[j] += xv * (float)wp[(n0 + j) * K];
+                    for (size_t i = 0; i < 32; i++) out32[i] += xv * (float)wp[(n0 + i) * K];
                 } else {
                     const float *wp = (const float *)w->data + k;
-                    for (size_t j = 0; j < 32; j++) out32[j] += xv * wp[(n0 + j) * K];
+                    for (size_t i = 0; i < 32; i++) out32[i] += xv * wp[(n0 + i) * K];
                 }
             }
             x86_store_linear_row(y, 0, n0, 16, out32, scale, bias);
             x86_store_linear_row(y, 0, n0 + 16, 16, out32 + 16, scale, bias);
         } else {
-            for (size_t j = 0; j < nc; j++) {
+            for (size_t i = 0; i < nc; i++) {
                 float sum = 0.0f;
                 if (w->type == Q8) {
-                    const int8_t *wr = (const int8_t *)w->data + (n0 + j) * K;
+                    const int8_t *wr = (const int8_t *)w->data + (n0 + i) * K;
                     for (size_t k = 0; k < K; k++) sum += xf[k] * (float)wr[k];
                 } else {
-                    const float *wr = (const float *)w->data + (n0 + j) * K;
+                    const float *wr = (const float *)w->data + (n0 + i) * K;
                     for (size_t k = 0; k < K; k++) sum += xf[k] * wr[k];
                 }
-                if (scale) sum *= scale[n0 + j];
-                if (bias) sum += bias[n0 + j];
-                velta_writef(y, n0 + j, sum);
+                if (scale) sum *= scale[n0 + i];
+                if (bias) sum += bias[n0 + i];
+                velta_writef(y, n0 + i, sum);
             }
         }
     }
+}
+#endif
+
+static const char *x86_linear_m1(const kernel_call *c, const float *xf, size_t K, size_t N) {
+    const step *s = c->s;
+    const tensor *w = &s->weight;
+    tensor *y = c->out;
+    const float *scale = w->scale;
+    const float *bias = (const float *)s->bias.data;
+    size_t work = N * K;
+
+    x86_linear_m1_job job = {w, y, xf, scale, bias, K, N};
+#ifdef VELTA_X86_FAST
+    size_t n_blocks = (N + 3) / 4;
+    velta_parallel_for(work >= 32768 ? c->threads : 1, n_blocks, x86_linear_m1_fast_work, &job);
+#else
+    size_t n_blocks = (N + 31) / 32;
+    velta_parallel_for(work >= 65536 ? c->threads : 1, n_blocks, x86_linear_m1_exact_work, &job);
 #endif
     return NULL;
 }
@@ -1098,128 +1122,130 @@ static inline float x86_q4_group_sum_fast(const uint8_t *wg, const float *xg, __
 }
 #endif
 
-static const char *x86_linear_q4_m1(const kernel_call *c, const float *xf, size_t K, size_t N) {
-    const step *s = c->s;
-    const tensor *w = &s->weight;
-    tensor *y = c->out;
-    const uint8_t *wd = (const uint8_t *)w->data;
-    const uint16_t *ws = w->q4_scale;
-    const float *bias = (const float *)s->bias.data;
-    size_t stride = q4_stride(K);
-    size_t n_groups = q4_groups(K);
-    size_t work = N * K;
+typedef struct {
+    const uint8_t *wd;
+    const uint16_t *ws;
+    const float *bias;
+    const float *xf;
+    tensor *y;
+    size_t K, N, stride, n_groups;
+#ifdef VELTA_X86_FAST
+    size_t full_groups, tail_k;
+#endif
+} x86_linear_q4_m1_job;
 
 #ifdef VELTA_X86_FAST
-    size_t full_groups = K / Q4_GROUP;
-    size_t tail_k = K - full_groups * Q4_GROUP;
-    size_t n_blocks = (N + 3) / 4;
-#ifdef _OPENMP
-#pragma omp parallel num_threads(c->threads) if (c->threads > 1 && work >= 32768)
-#else
-    (void)work;
-#endif
-    {
-        unsigned saved_csr = _mm_getcsr();
-        _mm_setcsr(saved_csr | 0x8040u);
-        const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1);
-        const __m128i m0f = _mm_set1_epi8(0x0f);
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-        for (size_t nb = 0; nb < n_blocks; nb++) {
-            size_t n0 = nb * 4;
-            size_t nr = N - n0 < 4 ? N - n0 : 4;
-            if (nr == 4) {
-                const uint8_t *w0 = wd + (n0 + 0) * stride, *w1 = wd + (n0 + 1) * stride;
-                const uint8_t *w2 = wd + (n0 + 2) * stride, *w3 = wd + (n0 + 3) * stride;
-                const uint16_t *s0 = ws + (n0 + 0) * n_groups, *s1 = ws + (n0 + 1) * n_groups;
-                const uint16_t *s2 = ws + (n0 + 2) * n_groups, *s3 = ws + (n0 + 3) * n_groups;
-                float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+static void x86_linear_q4_m1_fast_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const x86_linear_q4_m1_job *j = (const x86_linear_q4_m1_job *)arg;
+    const uint8_t *wd = j->wd;
+    const uint16_t *ws = j->ws;
+    const float *bias = j->bias, *xf = j->xf;
+    tensor *y = j->y;
+    size_t N = j->N, stride = j->stride, n_groups = j->n_groups;
+    size_t full_groups = j->full_groups, tail_k = j->tail_k;
+
+    unsigned saved_csr = _mm_getcsr();
+    _mm_setcsr(saved_csr | 0x8040u);
+    const __m128i lut = _mm_setr_epi8(0, 1, 2, 3, 4, 5, 6, 7, -8, -7, -6, -5, -4, -3, -2, -1);
+    const __m128i m0f = _mm_set1_epi8(0x0f);
+    for (size_t nb = start; nb < end; nb++) {
+        size_t n0 = nb * 4;
+        size_t nr = N - n0 < 4 ? N - n0 : 4;
+        if (nr == 4) {
+            const uint8_t *w0 = wd + (n0 + 0) * stride, *w1 = wd + (n0 + 1) * stride;
+            const uint8_t *w2 = wd + (n0 + 2) * stride, *w3 = wd + (n0 + 3) * stride;
+            const uint16_t *s0 = ws + (n0 + 0) * n_groups, *s1 = ws + (n0 + 1) * n_groups;
+            const uint16_t *s2 = ws + (n0 + 2) * n_groups, *s3 = ws + (n0 + 3) * n_groups;
+            float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+            for (size_t g = 0; g < full_groups; g++) {
+                const float *xg = xf + g * Q4_GROUP;
+                size_t bo = g * (Q4_GROUP / 2);
+                __m256 x0 = _mm256_loadu_ps(xg + 0), x1 = _mm256_loadu_ps(xg + 8);
+                __m256 x2 = _mm256_loadu_ps(xg + 16), x3 = _mm256_loadu_ps(xg + 24);
+                __m256 x4 = _mm256_loadu_ps(xg + 32), x5 = _mm256_loadu_ps(xg + 40);
+                __m256 x6 = _mm256_loadu_ps(xg + 48), x7 = _mm256_loadu_ps(xg + 56);
+                __m256 p0 = q4_dot32_fma(w0 + bo, x0, x1, x2, x3, lut, m0f, _mm256_setzero_ps());
+                p0 = q4_dot32_fma(w0 + bo + 16, x4, x5, x6, x7, lut, m0f, p0);
+                __m256 p1 = q4_dot32_fma(w1 + bo, x0, x1, x2, x3, lut, m0f, _mm256_setzero_ps());
+                p1 = q4_dot32_fma(w1 + bo + 16, x4, x5, x6, x7, lut, m0f, p1);
+                __m256 p2 = q4_dot32_fma(w2 + bo, x0, x1, x2, x3, lut, m0f, _mm256_setzero_ps());
+                p2 = q4_dot32_fma(w2 + bo + 16, x4, x5, x6, x7, lut, m0f, p2);
+                __m256 p3 = q4_dot32_fma(w3 + bo, x0, x1, x2, x3, lut, m0f, _mm256_setzero_ps());
+                p3 = q4_dot32_fma(w3 + bo + 16, x4, x5, x6, x7, lut, m0f, p3);
+                t0 += x86_q4_group_sum_fast(w0 + bo, xg, p0) * velta_decode(s0[g]);
+                t1 += x86_q4_group_sum_fast(w1 + bo, xg, p1) * velta_decode(s1[g]);
+                t2 += x86_q4_group_sum_fast(w2 + bo, xg, p2) * velta_decode(s2[g]);
+                t3 += x86_q4_group_sum_fast(w3 + bo, xg, p3) * velta_decode(s3[g]);
+            }
+            if (tail_k) {
+                size_t g = full_groups, k0 = g * Q4_GROUP, bo = g * (Q4_GROUP / 2);
+                float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+                for (size_t t = 0; t < tail_k; t++) {
+                    float xv = xf[k0 + t];
+                    size_t bi = bo + (t >> 1);
+                    int sh = (int)(t & 1u) * 4;
+                    p0 += xv * (float)((((w0[bi] >> sh) & 15) ^ 8) - 8);
+                    p1 += xv * (float)((((w1[bi] >> sh) & 15) ^ 8) - 8);
+                    p2 += xv * (float)((((w2[bi] >> sh) & 15) ^ 8) - 8);
+                    p3 += xv * (float)((((w3[bi] >> sh) & 15) ^ 8) - 8);
+                }
+                t0 += p0 * velta_decode(s0[g]);
+                t1 += p1 * velta_decode(s1[g]);
+                t2 += p2 * velta_decode(s2[g]);
+                t3 += p3 * velta_decode(s3[g]);
+            }
+            float out4[4] = {t0, t1, t2, t3};
+            for (size_t r = 0; r < 4; r++) {
+                float v = out4[r];
+                if (bias) v += bias[n0 + r];
+                velta_writef(y, n0 + r, v);
+            }
+        } else {
+            for (size_t r = 0; r < nr; r++) {
+                const uint8_t *wr = wd + (n0 + r) * stride;
+                const uint16_t *sr = ws + (n0 + r) * n_groups;
+                float total = 0.0f;
                 for (size_t g = 0; g < full_groups; g++) {
                     const float *xg = xf + g * Q4_GROUP;
                     size_t bo = g * (Q4_GROUP / 2);
-                    __m256 x0 = _mm256_loadu_ps(xg + 0), x1 = _mm256_loadu_ps(xg + 8);
-                    __m256 x2 = _mm256_loadu_ps(xg + 16), x3 = _mm256_loadu_ps(xg + 24);
-                    __m256 x4 = _mm256_loadu_ps(xg + 32), x5 = _mm256_loadu_ps(xg + 40);
-                    __m256 x6 = _mm256_loadu_ps(xg + 48), x7 = _mm256_loadu_ps(xg + 56);
-                    __m256 p0 = q4_dot32_fma(w0 + bo, x0, x1, x2, x3, lut, m0f, _mm256_setzero_ps());
-                    p0 = q4_dot32_fma(w0 + bo + 16, x4, x5, x6, x7, lut, m0f, p0);
-                    __m256 p1 = q4_dot32_fma(w1 + bo, x0, x1, x2, x3, lut, m0f, _mm256_setzero_ps());
-                    p1 = q4_dot32_fma(w1 + bo + 16, x4, x5, x6, x7, lut, m0f, p1);
-                    __m256 p2 = q4_dot32_fma(w2 + bo, x0, x1, x2, x3, lut, m0f, _mm256_setzero_ps());
-                    p2 = q4_dot32_fma(w2 + bo + 16, x4, x5, x6, x7, lut, m0f, p2);
-                    __m256 p3 = q4_dot32_fma(w3 + bo, x0, x1, x2, x3, lut, m0f, _mm256_setzero_ps());
-                    p3 = q4_dot32_fma(w3 + bo + 16, x4, x5, x6, x7, lut, m0f, p3);
-                    t0 += x86_q4_group_sum_fast(w0 + bo, xg, p0) * velta_decode(s0[g]);
-                    t1 += x86_q4_group_sum_fast(w1 + bo, xg, p1) * velta_decode(s1[g]);
-                    t2 += x86_q4_group_sum_fast(w2 + bo, xg, p2) * velta_decode(s2[g]);
-                    t3 += x86_q4_group_sum_fast(w3 + bo, xg, p3) * velta_decode(s3[g]);
+                    __m256 p = q4_dot32_fma(wr + bo, _mm256_loadu_ps(xg + 0),
+                                            _mm256_loadu_ps(xg + 8), _mm256_loadu_ps(xg + 16),
+                                            _mm256_loadu_ps(xg + 24), lut, m0f,
+                                            _mm256_setzero_ps());
+                    p = q4_dot32_fma(wr + bo + 16, _mm256_loadu_ps(xg + 32),
+                                     _mm256_loadu_ps(xg + 40), _mm256_loadu_ps(xg + 48),
+                                     _mm256_loadu_ps(xg + 56), lut, m0f, p);
+                    total += x86_q4_group_sum_fast(wr + bo, xg, p) * velta_decode(sr[g]);
                 }
                 if (tail_k) {
-                    size_t g = full_groups, k0 = g * Q4_GROUP, bo = g * (Q4_GROUP / 2);
-                    float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f;
+                    size_t g = full_groups, k0 = g * Q4_GROUP;
+                    const uint8_t *wg = wr + g * (Q4_GROUP / 2);
+                    float partial = 0.0f;
                     for (size_t t = 0; t < tail_k; t++) {
-                        float xv = xf[k0 + t];
-                        size_t bi = bo + (t >> 1);
-                        int sh = (int)(t & 1u) * 4;
-                        p0 += xv * (float)((((w0[bi] >> sh) & 15) ^ 8) - 8);
-                        p1 += xv * (float)((((w1[bi] >> sh) & 15) ^ 8) - 8);
-                        p2 += xv * (float)((((w2[bi] >> sh) & 15) ^ 8) - 8);
-                        p3 += xv * (float)((((w3[bi] >> sh) & 15) ^ 8) - 8);
+                        int nib = (wg[t >> 1] >> ((t & 1u) * 4)) & 15;
+                        partial += xf[k0 + t] * (float)((nib ^ 8) - 8);
                     }
-                    t0 += p0 * velta_decode(s0[g]);
-                    t1 += p1 * velta_decode(s1[g]);
-                    t2 += p2 * velta_decode(s2[g]);
-                    t3 += p3 * velta_decode(s3[g]);
+                    total += partial * velta_decode(sr[g]);
                 }
-                float out4[4] = {t0, t1, t2, t3};
-                for (size_t r = 0; r < 4; r++) {
-                    float v = out4[r];
-                    if (bias) v += bias[n0 + r];
-                    velta_writef(y, n0 + r, v);
-                }
-            } else {
-                for (size_t r = 0; r < nr; r++) {
-                    const uint8_t *wr = wd + (n0 + r) * stride;
-                    const uint16_t *sr = ws + (n0 + r) * n_groups;
-                    float total = 0.0f;
-                    for (size_t g = 0; g < full_groups; g++) {
-                        const float *xg = xf + g * Q4_GROUP;
-                        size_t bo = g * (Q4_GROUP / 2);
-                        __m256 p = q4_dot32_fma(wr + bo, _mm256_loadu_ps(xg + 0),
-                                                _mm256_loadu_ps(xg + 8), _mm256_loadu_ps(xg + 16),
-                                                _mm256_loadu_ps(xg + 24), lut, m0f,
-                                                _mm256_setzero_ps());
-                        p = q4_dot32_fma(wr + bo + 16, _mm256_loadu_ps(xg + 32),
-                                         _mm256_loadu_ps(xg + 40), _mm256_loadu_ps(xg + 48),
-                                         _mm256_loadu_ps(xg + 56), lut, m0f, p);
-                        total += x86_q4_group_sum_fast(wr + bo, xg, p) * velta_decode(sr[g]);
-                    }
-                    if (tail_k) {
-                        size_t g = full_groups, k0 = g * Q4_GROUP;
-                        const uint8_t *wg = wr + g * (Q4_GROUP / 2);
-                        float partial = 0.0f;
-                        for (size_t t = 0; t < tail_k; t++) {
-                            int nib = (wg[t >> 1] >> ((t & 1u) * 4)) & 15;
-                            partial += xf[k0 + t] * (float)((nib ^ 8) - 8);
-                        }
-                        total += partial * velta_decode(sr[g]);
-                    }
-                    if (bias) total += bias[n0 + r];
-                    velta_writef(y, n0 + r, total);
-                }
+                if (bias) total += bias[n0 + r];
+                velta_writef(y, n0 + r, total);
             }
         }
-        _mm_setcsr(saved_csr);
     }
+    _mm_setcsr(saved_csr);
+}
 #else
-    size_t n_blocks = (N + 31) / 32;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(c->threads) if (c->threads > 1 && work >= 65536)
-#else
-    (void)work;
-#endif
-    for (size_t nb = 0; nb < n_blocks; nb++) {
+static void x86_linear_q4_m1_exact_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const x86_linear_q4_m1_job *j = (const x86_linear_q4_m1_job *)arg;
+    const uint8_t *wd = j->wd;
+    const uint16_t *ws = j->ws;
+    const float *bias = j->bias, *xf = j->xf;
+    tensor *y = j->y;
+    size_t K = j->K, N = j->N, stride = j->stride, n_groups = j->n_groups;
+
+    for (size_t nb = start; nb < end; nb++) {
         size_t n0 = nb * 32;
         size_t nc = N - n0 < 32 ? N - n0 : 32;
         if (nc == 32) {
@@ -1244,7 +1270,7 @@ static const char *x86_linear_q4_m1(const kernel_call *c, const float *xf, size_
                 }
                 _Alignas(32) uint16_t su[32];
                 const uint16_t *sp = ws + n0 * n_groups + g;
-                for (size_t j = 0; j < 32; j++) su[j] = sp[j * n_groups];
+                for (size_t i = 0; i < 32; i++) su[i] = sp[i * n_groups];
                 __m256 sc0 = x86_decode_avx2(_mm_load_si128((const __m128i *)(su + 0)));
                 __m256 sc1 = x86_decode_avx2(_mm_load_si128((const __m128i *)(su + 8)));
                 __m256 sc2 = x86_decode_avx2(_mm_load_si128((const __m128i *)(su + 16)));
@@ -1262,9 +1288,9 @@ static const char *x86_linear_q4_m1(const kernel_call *c, const float *xf, size_
             x86_store_linear_row(y, 0, n0, 16, out32, NULL, bias);
             x86_store_linear_row(y, 0, n0 + 16, 16, out32 + 16, NULL, bias);
         } else {
-            for (size_t j = 0; j < nc; j++) {
-                const uint8_t *wr = wd + (n0 + j) * stride;
-                const uint16_t *sr = ws + (n0 + j) * n_groups;
+            for (size_t i = 0; i < nc; i++) {
+                const uint8_t *wr = wd + (n0 + i) * stride;
+                const uint16_t *sr = ws + (n0 + i) * n_groups;
                 float total = 0.0f;
                 for (size_t g = 0; g < n_groups; g++) {
                     size_t k0 = g * Q4_GROUP;
@@ -1277,11 +1303,37 @@ static const char *x86_linear_q4_m1(const kernel_call *c, const float *xf, size_
                     }
                     total += partial * velta_decode(sr[g]);
                 }
-                if (bias) total += bias[n0 + j];
-                velta_writef(y, n0 + j, total);
+                if (bias) total += bias[n0 + i];
+                velta_writef(y, n0 + i, total);
             }
         }
     }
+}
+#endif
+
+static const char *x86_linear_q4_m1(const kernel_call *c, const float *xf, size_t K, size_t N) {
+    const step *s = c->s;
+    const tensor *w = &s->weight;
+    tensor *y = c->out;
+    const uint8_t *wd = (const uint8_t *)w->data;
+    const uint16_t *ws = w->q4_scale;
+    const float *bias = (const float *)s->bias.data;
+    size_t stride = q4_stride(K);
+    size_t n_groups = q4_groups(K);
+    size_t work = N * K;
+
+#ifdef VELTA_X86_FAST
+    size_t full_groups = K / Q4_GROUP;
+    size_t tail_k = K - full_groups * Q4_GROUP;
+    size_t n_blocks = (N + 3) / 4;
+    x86_linear_q4_m1_job job = {
+        wd, ws, bias, xf, y, K, N, stride, n_groups, full_groups, tail_k,
+    };
+    velta_parallel_for(work >= 32768 ? c->threads : 1, n_blocks, x86_linear_q4_m1_fast_work, &job);
+#else
+    size_t n_blocks = (N + 31) / 32;
+    x86_linear_q4_m1_job job = {wd, ws, bias, xf, y, K, N, stride, n_groups};
+    velta_parallel_for(work >= 65536 ? c->threads : 1, n_blocks, x86_linear_q4_m1_exact_work, &job);
 #endif
     return NULL;
 }
@@ -1622,6 +1674,180 @@ static inline void linear_panel_compute(size_t mc, size_t mc6, size_t kc, int in
     }
 }
 
+typedef struct {
+    const tensor *x;
+    const tensor *w;
+    tensor *y;
+    const float *scale;
+    const float *bias;
+    float *ws_all;
+    float *a_global;
+    uint64_t *a_sub_bits;
+    uint8_t *a_sub_global;
+    size_t M, N, K;
+    size_t n_panels, m6_total, k_blocks, stride, n_groups;
+    size_t m_blocks, n_chunks;
+    size_t a_ws_floats, b_floats, ws_floats;
+    int is_q4, is_quant, p_outer, prepack_a;
+} x86_linear_job;
+
+static void x86_linear_prepack_a_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const x86_linear_job *j = (const x86_linear_job *)arg;
+    const tensor *x = j->x;
+    float *a_global = j->a_global;
+    uint64_t *a_sub_bits = j->a_sub_bits;
+    uint8_t *a_sub_global = j->a_sub_global;
+    size_t M = j->M, K = j->K, m6_total = j->m6_total;
+
+    for (size_t item = start; item < end; item++) {
+        size_t kb = item / m6_total;
+        size_t m6 = item % m6_total;
+        size_t k0 = kb * GEMM_KC;
+        size_t kc = K - k0 < GEMM_KC ? K - k0 : GEMM_KC;
+        size_t m0 = m6 * 6;
+        size_t mr = M - m0 < 6 ? M - m0 : 6;
+        float *dst = a_global + k0 * m6_total * 6 + m6 * kc * 6;
+        uint64_t *sbits = a_sub_bits ? (a_sub_bits + item * 4) : NULL;
+        int sub = x86_pack_a6_tensor_sub(x, m0, mr, k0, K, kc, dst, sbits);
+        if (a_sub_global) a_sub_global[item] = (uint8_t)sub;
+    }
+}
+
+static void x86_linear_tasks_work(size_t start, size_t end, int tid, void *arg) {
+    const x86_linear_job *j = (const x86_linear_job *)arg;
+    const tensor *x = j->x, *w = j->w;
+    tensor *y = j->y;
+    const float *scale = j->scale, *bias = j->bias;
+    const float *a_global = j->a_global;
+    const uint64_t *a_sub_bits = j->a_sub_bits;
+    const uint8_t *a_sub_global = j->a_sub_global;
+    size_t M = j->M, N = j->N, K = j->K;
+    size_t n_panels = j->n_panels, m6_total = j->m6_total, k_blocks = j->k_blocks;
+    size_t stride = j->stride, n_groups = j->n_groups;
+    size_t m_blocks = j->m_blocks, n_chunks = j->n_chunks;
+    int is_q4 = j->is_q4, is_quant = j->is_quant, p_outer = j->p_outer, prepack_a = j->prepack_a;
+
+#ifdef VELTA_X86_FAST
+    unsigned saved_csr = _mm_getcsr();
+    if (is_quant) _mm_setcsr(saved_csr | 0x8040u);
+#endif
+    (void)is_quant;
+
+    float *t_ws = j->ws_all + (size_t)tid * j->ws_floats;
+    float *a_pack = t_ws;
+    float *b_pack = t_ws + j->a_ws_floats;
+    float *c_acc = b_pack + j->b_floats;
+
+    for (size_t task = start; task < end; task++) {
+        size_t mb = task / n_chunks;
+        size_t nc_i = task % n_chunks;
+        size_t m6_start = (mb * m6_total) / m_blocks;
+        size_t m6_end = ((mb + 1) * m6_total) / m_blocks;
+        size_t m0 = m6_start * 6;
+        size_t m1 = m6_end * 6;
+        if (m1 > M) m1 = M;
+        if (m0 >= m1) continue;
+        size_t mc = m1 - m0;
+        size_t mc_pad = (mc + 5) / 6 * 6;
+        size_t mc6 = mc_pad / 6;
+
+        size_t p0 = (nc_i * n_panels) / n_chunks;
+        size_t p1 = ((nc_i + 1) * n_panels) / n_chunks;
+        size_t p_cnt = p1 - p0;
+        if (!p_cnt) continue;
+
+#ifndef VELTA_X86_FAST
+        uint8_t local_sub[GEMM_MC_MAX / 6 + 1];
+        uint64_t local_sub_bits[(GEMM_MC_MAX / 6 + 1) * 4];
+#endif
+
+        if (p_outer) {
+            for (size_t p = 0; p < p_cnt; p++) {
+                size_t n0 = (p0 + p) * 16;
+                size_t nc = N - n0 < 16 ? N - n0 : 16;
+                for (size_t kb = 0; kb < k_blocks; kb++) {
+                    size_t k0 = kb * GEMM_KC;
+                    size_t kc = K - k0 < GEMM_KC ? K - k0 : GEMM_KC;
+                    const float *a_slice = a_global + k0 * m6_total * 6 + m6_start * kc * 6;
+                    const uint8_t *sub_flags =
+                        a_sub_global ? (a_sub_global + kb * m6_total + m6_start) : NULL;
+                    const uint64_t *sub_bits_base =
+                        a_sub_bits ? (a_sub_bits + (kb * m6_total + m6_start) * 4) : NULL;
+                    if (is_q4) {
+                        q4_panel_compute(w, n0, nc, kb, kc, stride, n_groups, mc, mc6, a_slice,
+                                         sub_flags, sub_bits_base, b_pack, c_acc);
+                    } else {
+                        x86_pack_b16_panel(w, n0, nc, k0, K, kc, b_pack);
+                        linear_panel_compute(mc, mc6, kc, kb == 0, a_slice, b_pack, c_acc,
+                                             sub_flags, sub_bits_base);
+                    }
+                }
+                for (size_t m = 0; m < mc; m++)
+                    x86_store_linear_row(y, (m0 + m) * N, n0, nc, c_acc + m * 16, scale, bias);
+            }
+        } else {
+            for (size_t kb = 0; kb < k_blocks; kb++) {
+                size_t k0 = kb * GEMM_KC;
+                size_t kc = K - k0 < GEMM_KC ? K - k0 : GEMM_KC;
+                const float *a_slice;
+                const uint8_t *sub_flags = NULL;
+                const uint64_t *sub_bits_base = NULL;
+                if (prepack_a) {
+                    a_slice = a_global + k0 * m6_total * 6 + m6_start * kc * 6;
+                    sub_flags =
+                        a_sub_global ? (a_sub_global + kb * m6_total + m6_start) : NULL;
+                    sub_bits_base =
+                        a_sub_bits ? (a_sub_bits + (kb * m6_total + m6_start) * 4) : NULL;
+                } else {
+                    for (size_t mi = 0; mi < mc6; mi++) {
+                        size_t m = mi * 6;
+                        size_t mr = mc - m < 6 ? mc - m : 6;
+#ifndef VELTA_X86_FAST
+                        local_sub[mi] = (uint8_t)x86_pack_a6_tensor_sub(
+                            x, m0 + m, mr, k0, K, kc, a_pack + m * kc,
+                            is_quant ? local_sub_bits + mi * 4 : NULL);
+#else
+                        (void)x86_pack_a6_tensor(x, m0 + m, mr, k0, K, kc, a_pack + m * kc);
+#endif
+                    }
+                    a_slice = a_pack;
+#ifndef VELTA_X86_FAST
+                    sub_flags = is_quant ? local_sub : NULL;
+                    sub_bits_base = is_quant ? local_sub_bits : NULL;
+#endif
+                }
+                int init = (kb == 0);
+                for (size_t p = 0; p < p_cnt; p++) {
+                    size_t n0 = (p0 + p) * 16;
+                    size_t nc = N - n0 < 16 ? N - n0 : 16;
+                    float *c_panel = c_acc + p * mc_pad * 16;
+                    if (is_q4) {
+                        q4_panel_compute(w, n0, nc, kb, kc, stride, n_groups, mc, mc6, a_slice,
+                                         sub_flags, sub_bits_base, b_pack, c_panel);
+                    } else {
+                        x86_pack_b16_panel(w, n0, nc, k0, K, kc, b_pack);
+                        linear_panel_compute(mc, mc6, kc, init, a_slice, b_pack, c_panel,
+                                             sub_flags, sub_bits_base);
+                    }
+                }
+            }
+            for (size_t m = 0; m < mc; m++) {
+                size_t row_off = (m0 + m) * N;
+                for (size_t p = 0; p < p_cnt; p++) {
+                    size_t n0 = (p0 + p) * 16;
+                    size_t nc = N - n0 < 16 ? N - n0 : 16;
+                    x86_store_linear_row(y, row_off, n0, nc, c_acc + (p * mc_pad + m) * 16,
+                                         scale, bias);
+                }
+            }
+        }
+    }
+#ifdef VELTA_X86_FAST
+    if (is_quant) _mm_setcsr(saved_csr);
+#endif
+}
+
 static const char *x86_linear(const kernel_call *c) {
     const step *s = c->s;
     const tensor *x = c->in[0], *w = &s->weight;
@@ -1711,152 +1937,37 @@ static const char *x86_linear(const kernel_call *c) {
     uint8_t *a_sub_global = NULL;
 #endif
 
-#ifdef _OPENMP
-#pragma omp parallel num_threads(run_threads) if (run_threads > 1)
-#endif
-    {
-#ifdef VELTA_X86_FAST
-        unsigned saved_csr = _mm_getcsr();
-        if (is_quant) _mm_setcsr(saved_csr | 0x8040u);
-#endif
-        if (prepack_a) {
-            size_t pack_items = k_blocks * m6_total;
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-            for (size_t item = 0; item < pack_items; item++) {
-                size_t kb = item / m6_total;
-                size_t m6 = item % m6_total;
-                size_t k0 = kb * GEMM_KC;
-                size_t kc = K - k0 < GEMM_KC ? K - k0 : GEMM_KC;
-                size_t m0 = m6 * 6;
-                size_t mr = M - m0 < 6 ? M - m0 : 6;
-                float *dst = a_global + k0 * m6_total * 6 + m6 * kc * 6;
-                uint64_t *sbits = a_sub_bits ? (a_sub_bits + item * 4) : NULL;
-                int sub = x86_pack_a6_tensor_sub(x, m0, mr, k0, K, kc, dst, sbits);
-                if (a_sub_global) a_sub_global[item] = (uint8_t)sub;
-            }
-        }
+    x86_linear_job job = {
+        .x = x,
+        .w = w,
+        .y = y,
+        .scale = scale,
+        .bias = bias,
+        .ws_all = ws_all,
+        .a_global = a_global,
+        .a_sub_bits = a_sub_bits,
+        .a_sub_global = a_sub_global,
+        .M = M,
+        .N = N,
+        .K = K,
+        .n_panels = n_panels,
+        .m6_total = m6_total,
+        .k_blocks = k_blocks,
+        .stride = stride,
+        .n_groups = n_groups,
+        .m_blocks = m_blocks,
+        .n_chunks = n_chunks,
+        .a_ws_floats = a_ws_floats,
+        .b_floats = b_floats,
+        .ws_floats = ws_floats,
+        .is_q4 = is_q4,
+        .is_quant = is_quant,
+        .p_outer = p_outer,
+        .prepack_a = prepack_a,
+    };
 
-        int tid = 0;
-#ifdef _OPENMP
-        tid = omp_get_thread_num();
-#endif
-        float *t_ws = ws_all + (size_t)tid * ws_floats;
-        float *a_pack = t_ws;
-        float *b_pack = t_ws + a_ws_floats;
-        float *c_acc = b_pack + b_floats;
-
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-        for (size_t task = 0; task < total_tasks; task++) {
-            size_t mb = task / n_chunks;
-            size_t nc_i = task % n_chunks;
-            size_t m6_start = (mb * m6_total) / m_blocks;
-            size_t m6_end = ((mb + 1) * m6_total) / m_blocks;
-            size_t m0 = m6_start * 6;
-            size_t m1 = m6_end * 6;
-            if (m1 > M) m1 = M;
-            if (m0 >= m1) continue;
-            size_t mc = m1 - m0;
-            size_t mc_pad = (mc + 5) / 6 * 6;
-            size_t mc6 = mc_pad / 6;
-
-            size_t p0 = (nc_i * n_panels) / n_chunks;
-            size_t p1 = ((nc_i + 1) * n_panels) / n_chunks;
-            size_t p_cnt = p1 - p0;
-            if (!p_cnt) continue;
-
-#ifndef VELTA_X86_FAST
-            uint8_t local_sub[GEMM_MC_MAX / 6 + 1];
-            uint64_t local_sub_bits[(GEMM_MC_MAX / 6 + 1) * 4];
-#endif
-
-            if (p_outer) {
-                for (size_t p = 0; p < p_cnt; p++) {
-                    size_t n0 = (p0 + p) * 16;
-                    size_t nc = N - n0 < 16 ? N - n0 : 16;
-                    for (size_t kb = 0; kb < k_blocks; kb++) {
-                        size_t k0 = kb * GEMM_KC;
-                        size_t kc = K - k0 < GEMM_KC ? K - k0 : GEMM_KC;
-                        const float *a_slice = a_global + k0 * m6_total * 6 + m6_start * kc * 6;
-                        const uint8_t *sub_flags =
-                            a_sub_global ? (a_sub_global + kb * m6_total + m6_start) : NULL;
-                        const uint64_t *sub_bits_base =
-                            a_sub_bits ? (a_sub_bits + (kb * m6_total + m6_start) * 4) : NULL;
-                        if (is_q4) {
-                            q4_panel_compute(w, n0, nc, kb, kc, stride, n_groups, mc, mc6, a_slice,
-                                             sub_flags, sub_bits_base, b_pack, c_acc);
-                        } else {
-                            x86_pack_b16_panel(w, n0, nc, k0, K, kc, b_pack);
-                            linear_panel_compute(mc, mc6, kc, kb == 0, a_slice, b_pack, c_acc,
-                                                 sub_flags, sub_bits_base);
-                        }
-                    }
-                    for (size_t m = 0; m < mc; m++)
-                        x86_store_linear_row(y, (m0 + m) * N, n0, nc, c_acc + m * 16, scale, bias);
-                }
-            } else {
-                for (size_t kb = 0; kb < k_blocks; kb++) {
-                    size_t k0 = kb * GEMM_KC;
-                    size_t kc = K - k0 < GEMM_KC ? K - k0 : GEMM_KC;
-                    const float *a_slice;
-                    const uint8_t *sub_flags = NULL;
-                    const uint64_t *sub_bits_base = NULL;
-                    if (prepack_a) {
-                        a_slice = a_global + k0 * m6_total * 6 + m6_start * kc * 6;
-                        sub_flags =
-                            a_sub_global ? (a_sub_global + kb * m6_total + m6_start) : NULL;
-                        sub_bits_base =
-                            a_sub_bits ? (a_sub_bits + (kb * m6_total + m6_start) * 4) : NULL;
-                    } else {
-                        for (size_t mi = 0; mi < mc6; mi++) {
-                            size_t m = mi * 6;
-                            size_t mr = mc - m < 6 ? mc - m : 6;
-#ifndef VELTA_X86_FAST
-                            local_sub[mi] = (uint8_t)x86_pack_a6_tensor_sub(
-                                x, m0 + m, mr, k0, K, kc, a_pack + m * kc,
-                                is_quant ? local_sub_bits + mi * 4 : NULL);
-#else
-                            (void)x86_pack_a6_tensor(x, m0 + m, mr, k0, K, kc, a_pack + m * kc);
-#endif
-                        }
-                        a_slice = a_pack;
-#ifndef VELTA_X86_FAST
-                        sub_flags = is_quant ? local_sub : NULL;
-                        sub_bits_base = is_quant ? local_sub_bits : NULL;
-#endif
-                    }
-                    int init = (kb == 0);
-                    for (size_t p = 0; p < p_cnt; p++) {
-                        size_t n0 = (p0 + p) * 16;
-                        size_t nc = N - n0 < 16 ? N - n0 : 16;
-                        float *c_panel = c_acc + p * mc_pad * 16;
-                        if (is_q4) {
-                            q4_panel_compute(w, n0, nc, kb, kc, stride, n_groups, mc, mc6, a_slice,
-                                             sub_flags, sub_bits_base, b_pack, c_panel);
-                        } else {
-                            x86_pack_b16_panel(w, n0, nc, k0, K, kc, b_pack);
-                            linear_panel_compute(mc, mc6, kc, init, a_slice, b_pack, c_panel,
-                                                 sub_flags, sub_bits_base);
-                        }
-                    }
-                }
-                for (size_t m = 0; m < mc; m++) {
-                    size_t row_off = (m0 + m) * N;
-                    for (size_t p = 0; p < p_cnt; p++) {
-                        size_t n0 = (p0 + p) * 16;
-                        size_t nc = N - n0 < 16 ? N - n0 : 16;
-                        x86_store_linear_row(y, row_off, n0, nc, c_acc + (p * mc_pad + m) * 16,
-                                             scale, bias);
-                    }
-                }
-            }
-        }
-#ifdef VELTA_X86_FAST
-        if (is_quant) _mm_setcsr(saved_csr);
-#endif
-    }
+    if (prepack_a)
+        velta_parallel_for(run_threads, k_blocks * m6_total, x86_linear_prepack_a_work, &job);
+    velta_parallel_for(run_threads, total_tasks, x86_linear_tasks_work, &job);
     return NULL;
 }

@@ -75,31 +75,42 @@ static inline __m256 fast_tanh_avx2(__m256 x) {
 // REDUCE: LAYERNORM, RMSNORM, GLOBAL_AVG
 // ---------------------------------------------------------------------------
 
-static const char *x86_reduce(const kernel_call *c) {
-    const tensor *x = c->in[0];
-    const step *s = c->s;
-    tensor *y = c->out;
-    bool avg = s->op == GLOBAL_AVG, layer = s->op == LAYERNORM;
-    size_t n = avg ? x->dim[2] * x->dim[3] : x->dim[x->rank - 1];
-    size_t work = x->count;
-    size_t rows = work / n;
-    const float *w = (const float *)s->weight.data;
-    const float *b = (const float *)s->bias.data;
+typedef struct {
+    const kernel_call *c;
+    const tensor *x;
+    tensor *y;
+    const float *w;
+    const float *b;
+    size_t n;
+    size_t rows;
+    float eps;
+    bool avg;
+    bool layer;
+    atomic_int oom;
+} x86_reduce_job;
 
-    int oom = 0;
 #ifdef VELTA_X86_FAST
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(c->threads) if (c->threads > 1 && work >= 32768)
-#endif
-    for (size_t row = 0; row < rows; row++) {
-        size_t start = row * n;
+static void x86_reduce_fast_work(size_t start, size_t end, int tid, void *arg) {
+    x86_reduce_job *j = (x86_reduce_job *)arg;
+    const kernel_call *c = j->c;
+    const tensor *x = j->x;
+    tensor *y = j->y;
+    const float *w = j->w;
+    const float *b = j->b;
+    size_t n = j->n;
+    float eps = j->eps;
+    bool avg = j->avg;
+    bool layer = j->layer;
+
+    for (size_t row = start; row < end; row++) {
+        size_t base = row * n;
         _Alignas(32) float buf_s[4096];
         float *buf = buf_s;
         if (n > 4096) {
-            buf = x86_worker_buffer(c, 0, n, sizeof(float), &oom);
+            buf = x86_worker_buffer(c, tid, 0, n, sizeof(float), &j->oom);
             if (!buf) continue;
         }
-        x86_decode_slice(x, start, buf, n);
+        x86_decode_slice(x, base, buf, n);
 
         float mean = 0.0f;
         if (avg || layer) {
@@ -166,7 +177,7 @@ static const char *x86_reduce(const kernel_call *c) {
             sum += v * v;
         }
 
-        float inv = 1.0f / sqrtf(sum / (float)n + s->eps);
+        float inv = 1.0f / sqrtf(sum / (float)n + eps);
         __m256 vinv = _mm256_set1_ps(inv);
         i = 0;
         for (; i + 8 <= n; i += 8) {
@@ -176,28 +187,37 @@ static const char *x86_reduce(const kernel_call *c) {
             __m256 z = _mm256_setzero_ps();
             __m256 vw = w ? _mm256_loadu_ps(w + i) : z;
             __m256 vb = b ? _mm256_loadu_ps(b + i) : z;
-            x86_store8(y, start + i, x86_apply_scale_bias(v, vw, vb, w != NULL, b != NULL));
+            x86_store8(y, base + i, x86_apply_scale_bias(v, vw, vb, w != NULL, b != NULL));
         }
         for (; i < n; i++) {
             float v = layer ? (buf[i] - mean) * inv : buf[i] * inv;
             if (w) v *= w[i];
             if (b) v += b[i];
-            velta_writef(y, start + i, v);
+            velta_writef(y, base + i, v);
         }
     }
+}
 #else
-    // Process 4 rows per outer step to hide FP32 scalar add latency in exact mode.
-    size_t groups4 = (rows + 3) / 4;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(c->threads) if (c->threads > 1 && work >= 32768)
-#endif
-    for (size_t g = 0; g < groups4; g++) {
+static void x86_reduce_exact_work(size_t start, size_t end, int tid, void *arg) {
+    x86_reduce_job *j = (x86_reduce_job *)arg;
+    const kernel_call *c = j->c;
+    const tensor *x = j->x;
+    tensor *y = j->y;
+    const float *w = j->w;
+    const float *b = j->b;
+    size_t n = j->n;
+    size_t rows = j->rows;
+    float eps = j->eps;
+    bool avg = j->avg;
+    bool layer = j->layer;
+
+    for (size_t g = start; g < end; g++) {
         size_t r0 = g * 4;
         size_t nr = rows - r0 < 4 ? rows - r0 : 4;
         _Alignas(32) float buf_s[4 * 2048];
         float *buf = buf_s;
         if (n > 2048) {
-            buf = x86_worker_buffer(c, 0, n, nr * sizeof(float), &oom);
+            buf = x86_worker_buffer(c, tid, 0, n, nr * sizeof(float), &j->oom);
             if (!buf) continue;
         }
         for (size_t r = 0; r < nr; r++) x86_decode_slice(x, (r0 + r) * n, buf + r * n, n);
@@ -270,10 +290,10 @@ static const char *x86_reduce(const kernel_call *c) {
         }
 
         for (size_t r = 0; r < nr; r++) {
-            float rms = sqrtf(sum[r] / (float)n + s->eps);
+            float rms = sqrtf(sum[r] / (float)n + eps);
             float inv = 1.0f / rms;
             float mr = mean[r];
-            size_t start = (r0 + r) * n;
+            size_t base = (r0 + r) * n;
             const float *pr = buf + r * n;
             __m256 vm = _mm256_set1_ps(mr);
             __m256 vrms = _mm256_set1_ps(rms);
@@ -287,7 +307,7 @@ static const char *x86_reduce(const kernel_call *c) {
                 v = f32_div ? _mm256_div_ps(v, vrms) : _mm256_mul_ps(v, vinv);
                 if (w) v = _mm256_mul_ps(v, _mm256_loadu_ps(w + i));
                 if (b) v = _mm256_add_ps(v, _mm256_loadu_ps(b + i));
-                x86_store8(y, start + i, v);
+                x86_store8(y, base + i, v);
             }
             for (; i < n; i++) {
                 float v = pr[i];
@@ -295,12 +315,45 @@ static const char *x86_reduce(const kernel_call *c) {
                 v = f32_div ? v / rms : v * inv;
                 if (w) v *= w[i];
                 if (b) v += b[i];
-                velta_writef(y, start + i, v);
+                velta_writef(y, base + i, v);
             }
         }
     }
+}
 #endif
-    return oom ? "Out of memory" : NULL;
+
+static const char *x86_reduce(const kernel_call *c) {
+    const tensor *x = c->in[0];
+    const step *s = c->s;
+    tensor *y = c->out;
+    bool avg = s->op == GLOBAL_AVG, layer = s->op == LAYERNORM;
+    size_t n = avg ? x->dim[2] * x->dim[3] : x->dim[x->rank - 1];
+    size_t work = x->count;
+    size_t rows = work / n;
+    int run_threads = (c->threads > 1 && work >= 32768) ? c->threads : 1;
+
+    x86_reduce_job job = {
+        .c = c,
+        .x = x,
+        .y = y,
+        .w = (const float *)s->weight.data,
+        .b = (const float *)s->bias.data,
+        .n = n,
+        .rows = rows,
+        .eps = s->eps,
+        .avg = avg,
+        .layer = layer,
+    };
+    atomic_init(&job.oom, 0);
+
+#ifdef VELTA_X86_FAST
+    velta_parallel_for(run_threads, rows, x86_reduce_fast_work, &job);
+#else
+    // Process 4 rows per outer step to hide FP32 scalar add latency in exact mode.
+    size_t groups4 = (rows + 3) / 4;
+    velta_parallel_for(run_threads, groups4, x86_reduce_exact_work, &job);
+#endif
+    return atomic_load_explicit(&job.oom, memory_order_relaxed) ? "Out of memory" : NULL;
 }
 
 #ifdef VELTA_X86_FAST
@@ -308,18 +361,21 @@ static const char *x86_reduce(const kernel_call *c) {
 // Fast AVX2 F32 transcendentals (SILU, TANH, GELU_TANH)
 // ---------------------------------------------------------------------------
 
-static const char *x86_fast_unary_trans(const kernel_call *c) {
-    const tensor *x = c->in[0];
-    tensor *y = c->out;
-    operation op = c->s->op;
-    size_t n = y->count;
-    int threads = c->threads;
-    (void)threads;
+typedef struct {
+    const tensor *x;
+    tensor *y;
+    operation op;
+} x86_unary_trans_job;
 
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1 && n >= 16384)
-#endif
-    for (size_t i = 0; i < (n & ~(size_t)7); i += 8) {
+static void x86_fast_unary_trans_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const x86_unary_trans_job *j = (const x86_unary_trans_job *)arg;
+    const tensor *x = j->x;
+    tensor *y = j->y;
+    operation op = j->op;
+
+    for (size_t b = start; b < end; b++) {
+        size_t i = b * 8;
         __m256 v = x86_load8(x, i);
         __m256 r;
         if (op == SILU) {
@@ -339,6 +395,18 @@ static const char *x86_fast_unary_trans(const kernel_call *c) {
         }
         x86_store8(y, i, r);
     }
+}
+
+static const char *x86_fast_unary_trans(const kernel_call *c) {
+    const tensor *x = c->in[0];
+    tensor *y = c->out;
+    operation op = c->s->op;
+    size_t n = y->count;
+    int threads = c->threads;
+
+    x86_unary_trans_job job = {x, y, op};
+    velta_parallel_for(n >= 16384 ? threads : 1, n >> 3, x86_fast_unary_trans_work, &job);
+
     for (size_t i = n & ~(size_t)7; i < n; i++) {
         float v = velta_readf(x, i);
         float r;

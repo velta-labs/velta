@@ -27,18 +27,28 @@ _Static_assert(KC % Q4_GROUP == 0, "KC must be a multiple of Q4_GROUP");
 static const char *reference(const kernel_call *c) { return velta_reference.run[c->s->op](c); }
 
 #ifndef VELTA_ARM64_FAST
+typedef struct {
+    const uint8_t *bytes;
+    uint16_t *dst;
+} neon_encode_job;
+
+static void neon_encode_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const neon_encode_job *j = (const neon_encode_job *)arg;
+    for (size_t b = start; b < end; b++)
+        vst1_u16(j->dst + 4 * b, enc4(vreinterpretq_f32_u8(vld1q_u8(j->bytes + 16 * b))));
+}
+
 static void encode_array(size_t n, const void *src, uint16_t *dst, int threads) {
     const uint8_t *bytes = src; // Inputs may be unaligned.
     size_t blocks = n / 4;
-    OMP(omp parallel for schedule(static) num_threads(threads) if (threads > 1 && n >= 65536))
-    for (size_t b = 0; b < blocks; b++)
-        vst1_u16(dst + 4 * b, enc4(vreinterpretq_f32_u8(vld1q_u8(bytes + 16 * b))));
+    neon_encode_job j = {bytes, dst};
+    velta_parallel_for(n >= 65536 ? threads : 1, blocks, neon_encode_work, &j);
     for (size_t i = blocks * 4; i < n; i++) {
         float v;
         memcpy(&v, bytes + 4 * i, 4);
         dst[i] = velta_encode(v);
     }
-    (void)threads;
 }
 #endif
 
@@ -307,30 +317,19 @@ struct gemm {
                   const float *acc);
 };
 
-static const char *gemm_run(const gemm *g) {
+typedef struct {
+    const gemm *g;
+    float *ws;
+    size_t panels, mc, chunks, mblocks, per;
+} neon_gemm_job;
+
+static void neon_gemm_work(size_t start, size_t end, int tid, void *arg) {
+    const neon_gemm_job *j = (const neon_gemm_job *)arg;
+    const gemm *g = j->g;
     const kernel_call *c = g->c;
-    size_t panels = (g->N + 15) / 16, mc = MC, chunks = (panels + NP - 1) / NP;
-    size_t mblocks = (g->M + mc - 1) / mc, threads = (size_t)c->threads;
-    // Small problems split panels first, then rows, until every thread has a task.
-    while (g->groups * mblocks * chunks < threads) {
-        if (chunks < panels)
-            chunks++;
-        else if (mc > 4) {
-            mc = (mc / 2 + 3) & ~(size_t)3;
-            mblocks = (g->M + mc - 1) / mc;
-        } else
-            break;
-    }
-    size_t tasks = g->groups * mblocks * chunks;
-    size_t per = MC * KC + KC * 16 + NP * MC * 16, total;
-    double work = (double)g->groups * (double)g->M * (double)g->N * (double)g->K;
-    int run = threads > 1 && work >= 65536 ? c->threads : 1;
-    float *ws =
-        velta_mul_size(per, (size_t)run, &total) ? velta_reserve_floats(c->aux, total) : NULL;
-    if (!ws) return "Out of memory";
-    OMP(omp parallel for schedule(static) num_threads(run) if (run > 1))
-    for (size_t task = 0; task < tasks; task++) {
-        float *a = ws + (size_t)thread_id() * per, *b = a + MC * KC, *acc = b + KC * 16;
+    size_t panels = j->panels, mc = j->mc, chunks = j->chunks, mblocks = j->mblocks;
+    float *a = j->ws + (size_t)tid * j->per, *b = a + MC * KC, *acc = b + KC * 16;
+    for (size_t task = start; task < end; task++) {
         size_t gi = task / (mblocks * chunks), rest = task % (mblocks * chunks);
         size_t m0 = rest / chunks * mc, chunk = rest % chunks, rows = min_size(mc, g->M - m0);
         size_t p0 = chunk * panels / chunks, p1 = (chunk + 1) * panels / chunks;
@@ -360,6 +359,31 @@ static const char *gemm_run(const gemm *g) {
             g->store(g, gi, m0, rows, p * 16, min_size(16, g->N - p * 16),
                      acc + (p - p0) * MC * 16);
     }
+}
+
+static const char *gemm_run(const gemm *g) {
+    const kernel_call *c = g->c;
+    size_t panels = (g->N + 15) / 16, mc = MC, chunks = (panels + NP - 1) / NP;
+    size_t mblocks = (g->M + mc - 1) / mc, threads = (size_t)c->threads;
+    // Small problems split panels first, then rows, until every thread has a task.
+    while (g->groups * mblocks * chunks < threads) {
+        if (chunks < panels)
+            chunks++;
+        else if (mc > 4) {
+            mc = (mc / 2 + 3) & ~(size_t)3;
+            mblocks = (g->M + mc - 1) / mc;
+        } else
+            break;
+    }
+    size_t tasks = g->groups * mblocks * chunks;
+    size_t per = MC * KC + KC * 16 + NP * MC * 16, total;
+    double work = (double)g->groups * (double)g->M * (double)g->N * (double)g->K;
+    int run = threads > 1 && work >= 65536 ? c->threads : 1;
+    float *ws =
+        velta_mul_size(per, (size_t)run, &total) ? velta_reserve_floats(c->aux, total) : NULL;
+    if (!ws) return "Out of memory";
+    neon_gemm_job job = {g, ws, panels, mc, chunks, mblocks, per};
+    velta_parallel_for(run, tasks, neon_gemm_work, &job);
     return NULL;
 }
 
@@ -381,21 +405,20 @@ static void linear_store(const gemm *g, size_t gi, size_t m0, size_t mc, size_t 
         store_row(g->c->out, (m0 + m) * g->N, n0, nc, acc + m * 16, s->weight.scale, s->bias.data);
 }
 
-// One row: 32 output channels per task, so the 8 independent sums hide the add latency.
-static const char *linear_m1(const kernel_call *c, size_t N, size_t K) {
-    const tensor *x = c->in[0], *w = &c->s->weight;
-    const float *xf = x->data;
-    if (x->type != F32) {
-        float *buf = velta_reserve_floats(c->aux, K);
-        if (!buf) return "Out of memory";
-        decode(x, 0, K, buf);
-        xf = buf;
-    }
-    size_t blocks = (N + 31) / 32;
-    int run = c->threads > 1 && N * K >= 65536 ? c->threads : 1;
-    (void)run; // without OpenMP
-    OMP(omp parallel for schedule(static) num_threads(run) if (run > 1))
-    for (size_t nb = 0; nb < blocks; nb++) {
+typedef struct {
+    const kernel_call *c;
+    const float *xf;
+    size_t N, K;
+} neon_m1_job;
+
+static void neon_m1_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const neon_m1_job *j = (const neon_m1_job *)arg;
+    const kernel_call *c = j->c;
+    const tensor *w = &c->s->weight;
+    const float *xf = j->xf;
+    size_t N = j->N, K = j->K;
+    for (size_t nb = start; nb < end; nb++) {
         _Alignas(64) float b[M1_KC * 32], sum[32];
         size_t n0 = nb * 32, nc = min_size(32, N - n0);
         float32x4_t acc[8];
@@ -412,6 +435,22 @@ static const char *linear_m1(const kernel_call *c, size_t N, size_t K) {
         for (int q = 0; q < 8; q++) vst1q_f32(sum + 4 * q, acc[q]);
         store_row(c->out, 0, n0, nc, sum, w->scale, c->s->bias.data);
     }
+}
+
+// One row: 32 output channels per task, so the 8 independent sums hide the add latency.
+static const char *linear_m1(const kernel_call *c, size_t N, size_t K) {
+    const tensor *x = c->in[0];
+    const float *xf = x->data;
+    if (x->type != F32) {
+        float *buf = velta_reserve_floats(c->aux, K);
+        if (!buf) return "Out of memory";
+        decode(x, 0, K, buf);
+        xf = buf;
+    }
+    size_t blocks = (N + 31) / 32;
+    int run = c->threads > 1 && N * K >= 65536 ? c->threads : 1;
+    neon_m1_job job = {c, xf, N, K};
+    velta_parallel_for(run, blocks, neon_m1_work, &job);
     return NULL;
 }
 
@@ -485,27 +524,25 @@ static inline float q4_group_sum_fast(const uint8_t *wg, const float *xg, float3
 }
 #endif
 
-static const char *linear_q4_m1(const kernel_call *c, size_t N, size_t K) {
-    const tensor *x = c->in[0], *w = &c->s->weight;
+typedef struct {
+    const kernel_call *c;
+    const float *xf;
+    size_t N, K, stride, n_groups;
+} neon_q4_m1_job;
+
+static void neon_q4_m1_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const neon_q4_m1_job *j = (const neon_q4_m1_job *)arg;
+    const kernel_call *c = j->c;
+    const tensor *w = &c->s->weight;
     const uint8_t *wd = (const uint8_t *)w->data;
     const uint16_t *ws = w->q4_scale;
     const float *bias = (const float *)c->s->bias.data;
-    _Alignas(64) float x_stack[4096];
-    const float *xf = (const float *)x->data;
-    if (x->type != F32) {
-        float *buf = K <= 4096 ? x_stack : velta_reserve_floats(c->aux, K);
-        if (!buf) return "Out of memory";
-        decode(x, 0, K, buf);
-        xf = buf;
-    }
-    size_t stride = q4_stride(K), n_groups = q4_groups(K);
-    int run = c->threads > 1 && (double)N * (double)K >= 65536 ? c->threads : 1;
-    (void)run; // without OpenMP
+    const float *xf = j->xf;
+    size_t N = j->N, K = j->K, stride = j->stride, n_groups = j->n_groups;
 #ifdef VELTA_ARM64_FAST
     size_t full_groups = K / Q4_GROUP, tail_k = K - full_groups * Q4_GROUP;
-    size_t blocks = (N + 3) / 4;
-    OMP(omp parallel for schedule(static) num_threads(run) if (run > 1))
-    for (size_t nb = 0; nb < blocks; nb++) {
+    for (size_t nb = start; nb < end; nb++) {
         size_t n0 = nb * 4, nr = min_size(4, N - n0);
         if (nr == 4) {
             const uint8_t *w0 = wd + (n0 + 0) * stride, *w1 = wd + (n0 + 1) * stride;
@@ -584,9 +621,7 @@ static const char *linear_q4_m1(const kernel_call *c, size_t N, size_t K) {
         }
     }
 #else
-    size_t blocks = (N + 15) / 16;
-    OMP(omp parallel for schedule(static) num_threads(run) if (run > 1))
-    for (size_t nb = 0; nb < blocks; nb++) {
+    for (size_t nb = start; nb < end; nb++) {
         size_t n0 = nb * 16, nc = min_size(16, N - n0);
         if (nc == 16) {
             float32x4_t tot[4];
@@ -645,6 +680,27 @@ static const char *linear_q4_m1(const kernel_call *c, size_t N, size_t K) {
         }
     }
 #endif
+}
+
+static const char *linear_q4_m1(const kernel_call *c, size_t N, size_t K) {
+    const tensor *x = c->in[0];
+    _Alignas(64) float x_stack[4096];
+    const float *xf = (const float *)x->data;
+    if (x->type != F32) {
+        float *buf = K <= 4096 ? x_stack : velta_reserve_floats(c->aux, K);
+        if (!buf) return "Out of memory";
+        decode(x, 0, K, buf);
+        xf = buf;
+    }
+    size_t stride = q4_stride(K), n_groups = q4_groups(K);
+    int run = c->threads > 1 && (double)N * (double)K >= 65536 ? c->threads : 1;
+#ifdef VELTA_ARM64_FAST
+    size_t blocks = (N + 3) / 4;
+#else
+    size_t blocks = (N + 15) / 16;
+#endif
+    neon_q4_m1_job job = {c, xf, N, K, stride, n_groups};
+    velta_parallel_for(run, blocks, neon_q4_m1_work, &job);
     return NULL;
 }
 
@@ -742,24 +798,25 @@ static inline float32x4_t window4(const float *row, size_t ox, size_t sw) {
     return vld1q_f32(v);
 }
 
-static const char *windows(const kernel_call *c) {
+typedef struct {
+    const kernel_call *c;
+    planes p;
+    size_t per, khw;
+    float *ws;
+    bool pool;
+} neon_win_job;
+
+static void neon_win_work(size_t start, size_t end, int tid, void *arg) {
+    const neon_win_job *j = (const neon_win_job *)arg;
+    const kernel_call *c = j->c;
     const step *s = c->s;
     tensor *y = c->out;
-    bool pool = s->op == POOL;
-    if (!y->count) return NULL;
-    if (y->dim[0] != 1 || (!pool && s->weight.dim[1] != 1)) return reference(c);
-    planes p;
-    size_t per, total, khw = s->kernel[0] * s->kernel[1], C = y->dim[1];
-    if (!plane_size(c, &p) || !velta_add_size(p.plane, khw, &per)) return "Out of memory";
-    size_t work = y->count * khw;
-    int run = c->threads > 1 && work >= 32768 ? c->threads : 1;
-    float *ws =
-        velta_mul_size(per, (size_t)run, &total) ? velta_reserve_floats(c->aux, total) : NULL;
-    if (!ws) return "Out of memory";
+    planes p = j->p;
+    size_t khw = j->khw;
+    bool pool = j->pool;
     const float *scale = s->weight.scale, *bias = s->bias.data;
-    OMP(omp parallel for schedule(static) num_threads(run) if (run > 1))
-    for (size_t ch = 0; ch < C; ch++) {
-        float *plane = ws + (size_t)thread_id() * per, *wk = plane + p.plane;
+    float *plane = j->ws + (size_t)tid * j->per, *wk = plane + p.plane;
+    for (size_t ch = start; ch < end; ch++) {
         pad_plane(c->in[0], ch * p.H * p.W, p.H, p.W, s->padding[0], s->padding[2], p.hp, p.wp,
                   pool ? -INFINITY : 0.0f, plane);
         if (!pool)
@@ -795,6 +852,24 @@ static const char *windows(const kernel_call *c) {
             }
         }
     }
+}
+
+static const char *windows(const kernel_call *c) {
+    const step *s = c->s;
+    tensor *y = c->out;
+    bool pool = s->op == POOL;
+    if (!y->count) return NULL;
+    if (y->dim[0] != 1 || (!pool && s->weight.dim[1] != 1)) return reference(c);
+    planes p;
+    size_t per, total, khw = s->kernel[0] * s->kernel[1], C = y->dim[1];
+    if (!plane_size(c, &p) || !velta_add_size(p.plane, khw, &per)) return "Out of memory";
+    size_t work = y->count * khw;
+    int run = c->threads > 1 && work >= 32768 ? c->threads : 1;
+    float *ws =
+        velta_mul_size(per, (size_t)run, &total) ? velta_reserve_floats(c->aux, total) : NULL;
+    if (!ws) return "Out of memory";
+    neon_win_job job = {c, p, per, khw, ws, pool};
+    velta_parallel_for(run, C, neon_win_work, &job);
     return NULL;
 }
 
@@ -831,29 +906,32 @@ static float32x4_t sum_rows4(const float *buf, size_t n, const float32x4_t *mean
     return acc;
 }
 
-static const char *reduce(const kernel_call *c) {
+typedef struct {
+    const kernel_call *c;
+    size_t n, rows;
+    bool avg, layer;
+    atomic_int oom;
+} neon_reduce_job;
+
+static void neon_reduce_work(size_t start, size_t end, int tid, void *arg) {
+    neon_reduce_job *j = (neon_reduce_job *)arg;
+    const kernel_call *c = j->c;
     const tensor *x = c->in[0];
     const step *s = c->s;
     tensor *y = c->out;
-    bool avg = s->op == GLOBAL_AVG, layer = s->op == LAYERNORM;
-    if (!x->count) return NULL;
-    size_t n = avg ? x->dim[2] * x->dim[3] : x->dim[x->rank - 1], rows = x->count / n;
-    size_t groups = (rows + 3) / 4;
+    size_t n = j->n, rows = j->rows;
+    bool avg = j->avg, layer = j->layer;
     const float *w = s->weight.data, *b = s->bias.data;
     float32x4_t fn = vdupq_n_f32((float)n);
-    int oom = 0, run = c->threads > 1 && x->count >= 32768 ? c->threads : 1;
-    (void)run; // without OpenMP
-    OMP(omp parallel for schedule(static) num_threads(run) if (run > 1))
-    for (size_t gi = 0; gi < groups; gi++) {
-        _Alignas(64) float stack[4 * 1024];
+    _Alignas(64) float stack[4 * 1024];
+    float *buf = stack;
+    if (n > 1024) buf = velta_reserve_floats(&c->workers[tid].slot[0], 4 * n);
+    if (!buf) {
+        atomic_store_explicit(&j->oom, 1, memory_order_relaxed);
+        return;
+    }
+    for (size_t gi = start; gi < end; gi++) {
         size_t r0 = gi * 4, nr = min_size(4, rows - r0);
-        float *buf = stack;
-        if (n > 1024) buf = velta_reserve_floats(&c->workers[thread_id()].slot[0], 4 * n);
-        if (!buf) {
-            OMP(omp atomic write)
-            oom = 1;
-            continue;
-        }
         for (size_t r = 0; r < 4; r++) {
             if (r < nr)
                 decode(x, (r0 + r) * n, n, buf + r * n);
@@ -875,14 +953,14 @@ static const char *reduce(const kernel_call *c) {
             bool divide = layer && x->type == F32; // float32 LayerNorm divides by rms
             float32x4_t vm = vdupq_n_f32(m[r]), vr = vdupq_n_f32(rms), vi = vdupq_n_f32(inv);
             const float *row = buf + r * n;
-            size_t start = (r0 + r) * n, i = 0;
+            size_t rstart = (r0 + r) * n, i = 0;
             for (; i + 4 <= n; i += 4) {
                 float32x4_t v = vld1q_f32(row + i);
                 if (layer) v = vsubq_f32(v, vm);
                 v = divide ? vdivq_f32(v, vr) : vmulq_f32(v, vi);
                 if (w) v = vmulq_f32(v, vld1q_f32(w + i));
                 if (b) v = vaddq_f32(v, vld1q_f32(b + i));
-                store4(y, start + i, v);
+                store4(y, rstart + i, v);
             }
             for (; i < n; i++) {
                 float v = row[i];
@@ -890,11 +968,23 @@ static const char *reduce(const kernel_call *c) {
                 v = divide ? v / rms : v * inv;
                 if (w) v *= w[i];
                 if (b) v += b[i];
-                velta_writef(y, start + i, v);
+                velta_writef(y, rstart + i, v);
             }
         }
     }
-    return oom ? "Out of memory" : NULL;
+}
+
+static const char *reduce(const kernel_call *c) {
+    const tensor *x = c->in[0];
+    const step *s = c->s;
+    bool avg = s->op == GLOBAL_AVG, layer = s->op == LAYERNORM;
+    if (!x->count) return NULL;
+    size_t n = avg ? x->dim[2] * x->dim[3] : x->dim[x->rank - 1], rows = x->count / n;
+    size_t groups = (rows + 3) / 4;
+    int run = c->threads > 1 && x->count >= 32768 ? c->threads : 1;
+    neon_reduce_job job = {.c = c, .n = n, .rows = rows, .avg = avg, .layer = layer, .oom = 0};
+    velta_parallel_for(run, groups, neon_reduce_work, &job);
+    return atomic_load_explicit(&job.oom, memory_order_relaxed) ? "Out of memory" : NULL;
 }
 
 // ---------------------------------------------------------------------------
@@ -909,11 +999,96 @@ static const uint8_t *mask_row(const tensor *mask, size_t h, size_t qi, size_t *
     return (const uint8_t *)mask->data + h * sh + qi * st;
 }
 
+typedef struct {
+    const kernel_call *c;
+    float *ws;
+    size_t H, T, D, Hkv, S, Dv, sp, vp, tiles, kf, head, packed, per;
+} neon_attn_job;
+
+static void neon_attn_pack_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const neon_attn_job *j = (const neon_attn_job *)arg;
+    const tensor *k = j->c->in[1], *v = j->c->in[2];
+    size_t D = j->D, S = j->S, Dv = j->Dv, sp = j->sp, vp = j->vp, kf = j->kf, head = j->head;
+    for (size_t item = start; item < end; item++) {
+        size_t h = item / (sp + vp), p = item % (sp + vp);
+        float *dst = j->ws + h * head;
+        if (p < sp)
+            pack_rows(k, h * S + p * 16, min_size(16, S - p * 16), 16, 0, D, D, dst + p * 16 * D);
+        else {
+            p -= sp;
+            pack_cols(v, h * S, p * 16, min_size(16, Dv - p * 16), Dv, S, dst + kf + p * 16 * S);
+        }
+    }
+}
+
+static void neon_attn_run_work(size_t start, size_t end, int tid, void *arg) {
+    const neon_attn_job *j = (const neon_attn_job *)arg;
+    const kernel_call *c = j->c;
+    const step *s = c->s;
+    const tensor *q = c->in[0], *mask = s->n == 4 ? c->in[3] : NULL;
+    tensor *out = c->out;
+    size_t T = j->T, D = j->D, S = j->S, Dv = j->Dv, sp = j->sp, vp = j->vp, tiles = j->tiles;
+    size_t kf = j->kf, head = j->head;
+    const float32x4_t scale = vdupq_n_f32(s->scale), ninf = vdupq_n_f32(-INFINITY);
+    float *qa = j->ws + j->packed + (size_t)tid * j->per, *pa = qa + D * 4;
+    float *tile = pa + sp * 64, *otile = tile + 64;
+    for (size_t task = start; task < end; task++) {
+        size_t h = task / tiles, i0 = task % tiles * 4, mr = min_size(4, T - i0);
+        const float *kp = j->ws + h / s->groups * head, *vpk = kp + kf;
+        const uint8_t *mrow[4] = {NULL, NULL, NULL, NULL};
+        size_t mstride = 0;
+        if (mask)
+            for (size_t r = 0; r < mr; r++) mrow[r] = mask_row(mask, h, i0 + r, &mstride);
+        // Scores, transposed to pa[j][4] so each lane walks one query's row in key order.
+        pack_rows(q, h * T + i0, mr, 4, 0, D, D, qa);
+        for (size_t p = 0; p < sp; p++) {
+            gemm4x16(D, qa, kp + p * 16 * D, tile, true);
+            for (size_t col = 0; col < 16; col += 4) {
+                float32x4_t t[4];
+                for (int r = 0; r < 4; r++) t[r] = vld1q_f32(tile + r * 16 + col);
+                transpose4(t);
+                for (size_t u = 0; u < 4; u++) vst1q_f32(pa + (p * 16 + col + u) * 4, t[u]);
+            }
+        }
+        float32x4_t peak = ninf;
+        for (size_t col = 0; col < S; col++) {
+            uint32_t hide[4] = {0, 0, 0, 0};
+            for (size_t r = 0; r < mr; r++)
+                if ((s->causal && col > i0 + r) || (mask && !mrow[r][col * mstride])) hide[r] = ~0u;
+            float32x4_t t = vmulq_f32(vld1q_f32(pa + 4 * col), scale);
+            t = vbslq_f32(vld1q_u32(hide), vaddq_f32(t, ninf), t);
+            vst1q_f32(pa + 4 * col, t);
+            peak = max_nan(peak, t);
+        }
+        float32x4_t z = vdupq_n_f32(0);
+        for (size_t col = 0; col < S; col++) {
+            uint16_t e[4];
+            vst1_u16(e, enc4(vsubq_f32(vld1q_f32(pa + 4 * col), peak)));
+            for (int r = 0; r < 4; r++) e[r] = c->table[e[r]];
+            float32x4_t ev = dec4(vld1_u16(e));
+            vst1q_f32(pa + 4 * col, ev);
+            z = vaddq_f32(z, ev);
+        }
+        float inv[4], top[4];
+        vst1q_f32(inv, vdivq_f32(vdupq_n_f32(1), z));
+        vst1q_f32(top, peak);
+        for (size_t p = 0; p < vp; p++) {
+            size_t d0 = p * 16, nc = min_size(16, Dv - d0);
+            gemm4x16(S, pa, vpk + p * 16 * S, otile, true);
+            for (size_t r = 0; r < mr; r++) {
+                float *o = otile + r * 16;
+                for (size_t col = 0; col < nc; col++)
+                    o[col] = top[r] == -INFINITY ? 0 : o[col] * inv[r];
+                store_row(out, (h * T + i0 + r) * Dv, d0, nc, o, NULL, NULL);
+            }
+        }
+    }
+}
+
 static const char *attention(const kernel_call *c) {
     if (!c->table) return reference(c); // float32 attention uses libm exp
-    const step *s = c->s;
-    const tensor *q = c->in[0], *k = c->in[1], *v = c->in[2], *mask = s->n == 4 ? c->in[3] : NULL;
-    tensor *out = c->out;
+    const tensor *q = c->in[0], *k = c->in[1], *v = c->in[2];
     size_t H = q->dim[1], T = q->dim[2], D = q->dim[3], Hkv = k->dim[1], S = k->dim[2];
     size_t Dv = v->dim[3], sp = (S + 15) / 16, vp = (Dv + 15) / 16, tiles = (T + 3) / 4;
     // Pack K as [D][16] key panels and V as [S][16] column panels, once per KV head.
@@ -928,71 +1103,9 @@ static const char *attention(const kernel_call *c) {
         return "Out of memory";
     float *ws = velta_reserve_floats(c->aux, total);
     if (!ws) return "Out of memory";
-    OMP(omp parallel for schedule(static) num_threads(run) if (run > 1))
-    for (size_t item = 0; item < Hkv * (sp + vp); item++) {
-        size_t h = item / (sp + vp), p = item % (sp + vp);
-        float *dst = ws + h * head;
-        if (p < sp)
-            pack_rows(k, h * S + p * 16, min_size(16, S - p * 16), 16, 0, D, D, dst + p * 16 * D);
-        else {
-            p -= sp;
-            pack_cols(v, h * S, p * 16, min_size(16, Dv - p * 16), Dv, S, dst + kf + p * 16 * S);
-        }
-    }
-    const float32x4_t scale = vdupq_n_f32(s->scale), ninf = vdupq_n_f32(-INFINITY);
-    OMP(omp parallel for schedule(static) num_threads(run) if (run > 1))
-    for (size_t task = 0; task < H * tiles; task++) {
-        float *qa = ws + packed + (size_t)thread_id() * per, *pa = qa + D * 4;
-        float *tile = pa + sp * 64, *otile = tile + 64;
-        size_t h = task / tiles, i0 = task % tiles * 4, mr = min_size(4, T - i0);
-        const float *kp = ws + h / s->groups * head, *vpk = kp + kf;
-        const uint8_t *mrow[4] = {NULL, NULL, NULL, NULL};
-        size_t mstride = 0;
-        if (mask)
-            for (size_t r = 0; r < mr; r++) mrow[r] = mask_row(mask, h, i0 + r, &mstride);
-        // Scores, transposed to pa[j][4] so each lane walks one query's row in key order.
-        pack_rows(q, h * T + i0, mr, 4, 0, D, D, qa);
-        for (size_t p = 0; p < sp; p++) {
-            gemm4x16(D, qa, kp + p * 16 * D, tile, true);
-            for (size_t j = 0; j < 16; j += 4) {
-                float32x4_t t[4];
-                for (int r = 0; r < 4; r++) t[r] = vld1q_f32(tile + r * 16 + j);
-                transpose4(t);
-                for (size_t u = 0; u < 4; u++) vst1q_f32(pa + (p * 16 + j + u) * 4, t[u]);
-            }
-        }
-        float32x4_t peak = ninf;
-        for (size_t j = 0; j < S; j++) {
-            uint32_t hide[4] = {0, 0, 0, 0};
-            for (size_t r = 0; r < mr; r++)
-                if ((s->causal && j > i0 + r) || (mask && !mrow[r][j * mstride])) hide[r] = ~0u;
-            float32x4_t t = vmulq_f32(vld1q_f32(pa + 4 * j), scale);
-            t = vbslq_f32(vld1q_u32(hide), vaddq_f32(t, ninf), t);
-            vst1q_f32(pa + 4 * j, t);
-            peak = max_nan(peak, t);
-        }
-        float32x4_t z = vdupq_n_f32(0);
-        for (size_t j = 0; j < S; j++) {
-            uint16_t e[4];
-            vst1_u16(e, enc4(vsubq_f32(vld1q_f32(pa + 4 * j), peak)));
-            for (int r = 0; r < 4; r++) e[r] = c->table[e[r]];
-            float32x4_t ev = dec4(vld1_u16(e));
-            vst1q_f32(pa + 4 * j, ev);
-            z = vaddq_f32(z, ev);
-        }
-        float inv[4], top[4];
-        vst1q_f32(inv, vdivq_f32(vdupq_n_f32(1), z));
-        vst1q_f32(top, peak);
-        for (size_t p = 0; p < vp; p++) {
-            size_t d0 = p * 16, nc = min_size(16, Dv - d0);
-            gemm4x16(S, pa, vpk + p * 16 * S, otile, true);
-            for (size_t r = 0; r < mr; r++) {
-                float *o = otile + r * 16;
-                for (size_t j = 0; j < nc; j++) o[j] = top[r] == -INFINITY ? 0 : o[j] * inv[r];
-                store_row(out, (h * T + i0 + r) * Dv, d0, nc, o, NULL, NULL);
-            }
-        }
-    }
+    neon_attn_job job = {c, ws, H, T, D, Hkv, S, Dv, sp, vp, tiles, kf, head, packed, per};
+    velta_parallel_for(run, Hkv * (sp + vp), neon_attn_pack_work, &job);
+    velta_parallel_for(run, H * tiles, neon_attn_run_work, &job);
     return NULL;
 }
 
@@ -1001,26 +1114,25 @@ static const char *attention(const kernel_call *c) {
 // Elementwise: RELU, RELU6 and NEG in vectors, table lookups, ADD and MUL
 // ---------------------------------------------------------------------------
 
-static const char *unary(const kernel_call *c) {
+static void neon_lut_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const kernel_call *c = (const kernel_call *)arg;
+    const tensor *x = c->in[0];
+    uint16_t *dst = (uint16_t *)c->out->data;
+    const uint16_t *table = c->table;
+    for (size_t i = start; i < end; i++)
+        dst[i] = table[x->type == BF16 ? ((const uint16_t *)x->data)[i]
+                                       : velta_encode(((const float *)x->data)[i])];
+}
+
+static void neon_unary_vec_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const kernel_call *c = (const kernel_call *)arg;
     const tensor *x = c->in[0];
     tensor *y = c->out;
     operation op = c->s->op;
-    size_t n = y->count, blocks = n / 4;
-    int run = c->threads > 1 && n >= 65536 ? c->threads : 1;
-    (void)run; // without OpenMP
-    if (op != RELU && op != RELU6 && op != NEG) {
-        if (!c->table) return reference(c); // float32 transcendentals use libm
-        uint16_t *dst = y->data;
-        OMP(omp parallel for schedule(static) num_threads(run) if (run > 1))
-        for (size_t i = 0; i < n; i++)
-            dst[i] = c->table[x->type == BF16 ? ((const uint16_t *)x->data)[i]
-                                              : velta_encode(((const float *)x->data)[i])];
-        return NULL;
-    }
-    // ReLU keeps -0 since -0 < 0 is false, and NaN stays NaN (rule 6).
     const float32x4_t zero = vdupq_n_f32(0), six = vdupq_n_f32(6);
-    OMP(omp parallel for schedule(static) num_threads(run) if (run > 1))
-    for (size_t b = 0; b < blocks; b++) {
+    for (size_t b = start; b < end; b++) {
         float32x4_t v = load4(x, 4 * b);
         if (op == NEG)
             v = vnegq_f32(v);
@@ -1029,6 +1141,21 @@ static const char *unary(const kernel_call *c) {
         if (op == RELU6) v = vbslq_f32(vcgtq_f32(v, six), six, v);
         store4(y, 4 * b, v);
     }
+}
+
+static const char *unary(const kernel_call *c) {
+    const tensor *x = c->in[0];
+    tensor *y = c->out;
+    operation op = c->s->op;
+    size_t n = y->count, blocks = n / 4;
+    int run = c->threads > 1 && n >= 65536 ? c->threads : 1;
+    if (op != RELU && op != RELU6 && op != NEG) {
+        if (!c->table) return reference(c); // float32 transcendentals use libm
+        velta_parallel_for(run, n, neon_lut_work, (void *)c);
+        return NULL;
+    }
+    // ReLU keeps -0 since -0 < 0 is false, and NaN stays NaN (rule 6).
+    velta_parallel_for(run, blocks, neon_unary_vec_work, (void *)c);
     for (size_t i = blocks * 4; i < n; i++) {
         float v = velta_readf(x, i);
         v = op == NEG ? -v : v < 0 ? 0 : op == RELU6 && v > 6 ? 6 : v;
@@ -1037,19 +1164,21 @@ static const char *unary(const kernel_call *c) {
     return NULL;
 }
 
-// Broadcasting ADD and MUL over rows of the output's last dimension. An operand's last
-// dimension is either the full row or 1.
-static const char *binary(const kernel_call *c) {
+typedef struct {
+    const kernel_call *c;
+    size_t L, sa, sb;
+    bool add;
+} neon_binary_job;
+
+static void neon_binary_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const neon_binary_job *j = (const neon_binary_job *)arg;
+    const kernel_call *c = j->c;
     const tensor *a = c->in[0], *b = c->in[1];
     tensor *y = c->out;
-    if (!y->count) return NULL;
-    bool add = c->s->op == ADD;
-    size_t L = y->rank ? y->dim[y->rank - 1] : 1, rows = y->count / L;
-    int run = c->threads > 1 && y->count >= 65536 ? c->threads : 1;
-    (void)run; // without OpenMP
-    size_t sa = a->rank && a->dim[a->rank - 1] == L, sb = b->rank && b->dim[b->rank - 1] == L;
-    OMP(omp parallel for schedule(static) num_threads(run) if (run > 1))
-    for (size_t r = 0; r < rows; r++) {
+    size_t L = j->L, sa = j->sa, sb = j->sb;
+    bool add = j->add;
+    for (size_t r = start; r < end; r++) {
         size_t oa = velta_broadcast_index(a, y, r * L), ob = velta_broadcast_index(b, y, r * L),
                i = 0;
         float32x4_t ca = vdupq_n_f32(velta_readf(a, oa)), cb = vdupq_n_f32(velta_readf(b, ob));
@@ -1062,6 +1191,20 @@ static const char *binary(const kernel_call *c) {
             velta_writef(y, r * L + i, add ? u + v : u * v);
         }
     }
+}
+
+// Broadcasting ADD and MUL over rows of the output's last dimension. An operand's last
+// dimension is either the full row or 1.
+static const char *binary(const kernel_call *c) {
+    const tensor *a = c->in[0], *b = c->in[1];
+    tensor *y = c->out;
+    if (!y->count) return NULL;
+    bool add = c->s->op == ADD;
+    size_t L = y->rank ? y->dim[y->rank - 1] : 1, rows = y->count / L;
+    int run = c->threads > 1 && y->count >= 65536 ? c->threads : 1;
+    size_t sa = a->rank && a->dim[a->rank - 1] == L, sb = b->rank && b->dim[b->rank - 1] == L;
+    neon_binary_job job = {c, L, sa, sb, add};
+    velta_parallel_for(run, rows, neon_binary_work, &job);
     return NULL;
 }
 #endif

@@ -1,29 +1,59 @@
 #include "kernels.h"
+#include "pool.h"
 #include <float.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <string.h>
-#ifdef _OPENMP
-#include <omp.h>
-#define PARALLEL _Pragma("omp parallel for num_threads(c->threads) if(c->threads>1 && work>=131072)")
-#else
-#define PARALLEL (void)work;
-#endif
 
 _Static_assert(FLT_EVAL_METHOD == 0 && sizeof(float) == 4 && FLT_MANT_DIG == 24 &&
                    DBL_MANT_DIG == 53,
                "Velta requires IEEE binary32 and binary64");
 
-static void encode_array(size_t n, const void *src, uint16_t *dst, int threads) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1 && n >= 262144)
-#else
-    (void)threads;
-#endif
-    for (size_t i = 0; i < n; i++) {
+typedef struct {
+    const void *src;
+    uint16_t *dst;
+} encode_job;
+
+static void encode_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const encode_job *j = (const encode_job *)arg;
+    const uint8_t *in = (const uint8_t *)j->src;
+    for (size_t i = start; i < end; i++) {
         float x;
-        memcpy(&x, (const uint8_t *)src + 4 * i, 4);
-        dst[i] = velta_encode(x);
+        memcpy(&x, in + 4 * i, 4);
+        j->dst[i] = velta_encode(x);
+    }
+}
+
+static void encode_array(size_t n, const void *src, uint16_t *dst, int threads) {
+    encode_job j = {src, dst};
+    velta_parallel_for(n >= 262144 ? threads : 1, n, encode_work, &j);
+}
+
+typedef struct {
+    const void *src;
+    uint8_t *out;
+    bool bf16;
+} decode_job;
+
+static void decode_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const decode_job *j = (const decode_job *)arg;
+    if (j->bf16) {
+        const uint16_t *src = (const uint16_t *)j->src;
+        for (size_t i = start; i < end; i++) {
+            uint32_t u = (uint32_t)src[i] << 16;
+            if ((u & 0x7fffffffu) > 0x7f800000u) u = 0x7fc00000u;
+            memcpy(j->out + 4 * i, &u, 4);
+        }
+    } else {
+        const float *src = (const float *)j->src;
+        for (size_t i = start; i < end; i++) {
+            uint32_t u;
+            memcpy(&u, src + i, 4);
+            if ((u & 0x7fffffffu) > 0x7f800000u) u = 0x7fc00000u;
+            memcpy(j->out + 4 * i, &u, 4);
+        }
     }
 }
 
@@ -33,33 +63,8 @@ static void decode_result(const tensor *t, void *dst, int threads) {
         return;
     }
     size_t n = t->count;
-    uint8_t *out = dst;
-    if (t->type == BF16) {
-        const uint16_t *src = t->data;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1 && n >= 262144)
-#else
-        (void)threads;
-#endif
-        for (size_t i = 0; i < n; i++) {
-            uint32_t u = (uint32_t)src[i] << 16;
-            if ((u & 0x7fffffffu) > 0x7f800000u) u = 0x7fc00000u;
-            memcpy(out + 4 * i, &u, 4);
-        }
-        return;
-    }
-    const float *src = t->data;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1 && n >= 262144)
-#else
-    (void)threads;
-#endif
-    for (size_t i = 0; i < n; i++) {
-        uint32_t u;
-        memcpy(&u, src + i, 4);
-        if ((u & 0x7fffffffu) > 0x7f800000u) u = 0x7fc00000u;
-        memcpy(out + 4 * i, &u, 4);
-    }
+    decode_job j = {t->data, (uint8_t *)dst, t->type == BF16};
+    velta_parallel_for(n >= 262144 ? threads : 1, n, decode_work, &j);
 }
 
 static uint16_t entry(operation op, uint16_t b) {
@@ -139,14 +144,22 @@ static float unary(operation op, float x) {
     }
 }
 
+static void lut_elemwise_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const kernel_call *c = (const kernel_call *)arg;
+    const tensor *x = c->in[0];
+    uint16_t *y = (uint16_t *)c->out->data;
+    const uint16_t *table = c->table;
+    for (size_t i = start; i < end; i++) y[i] = table[velta_bits(x, i)];
+}
+
 static const char *elemwise(const kernel_call *c) {
     const tensor *x = c->in[0];
     tensor *y = c->out;
     operation op = c->s->op;
     size_t work = y->count;
     if (c->table) {
-        PARALLEL
-        for (size_t i = 0; i < work; i++) ((uint16_t *)y->data)[i] = c->table[velta_bits(x, i)];
+        velta_parallel_for(work >= 131072 ? c->threads : 1, work, lut_elemwise_work, (void *)c);
     } else if (c->s->n == 1) {
         for (size_t i = 0; i < work; i++) velta_writef(y, i, unary(op, velta_readf(x, i)));
     } else {
@@ -179,24 +192,24 @@ static inline float affine(const step *s, float sum, size_t j) {
 
 // Decode one group at a time and reuse it across rows. Independent columns
 // let a C compiler vectorize without reordering either sum.
-static const char *linear_q4(const kernel_call *c) {
+static void linear_q4_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const kernel_call *c = (const kernel_call *)arg;
     const tensor *x = c->in[0], *w = &c->s->weight;
-    size_t n = w->dim[0], k = w->dim[1], work = c->out->count * k;
-    if (!c->out->count) return NULL;
-    size_t m = c->out->count / n;
+    size_t n = w->dim[0], k = w->dim[1], m = c->out->count / n;
     enum { ROWS = 64, COLS = 16 };
-    PARALLEL
-    for (size_t j = 0; j < n; j += COLS) {
+    for (size_t jb = start; jb < end; jb++) {
+        size_t j = jb * COLS;
         size_t cols = n - j < COLS ? n - j : COLS;
         for (size_t i = 0; i < m; i += ROWS) {
             size_t rows = m - i < ROWS ? m - i : ROWS;
             float total[ROWS][COLS] = {0};
             for (size_t g = 0; g < q4_groups(k); g++) {
-                size_t start = g * Q4_GROUP;
-                size_t len = k - start < Q4_GROUP ? k - start : Q4_GROUP;
+                size_t gstart = g * Q4_GROUP;
+                size_t len = k - gstart < Q4_GROUP ? k - gstart : Q4_GROUP;
                 float q[Q4_GROUP][COLS] = {0}, scale[COLS] = {0};
                 for (size_t d = 0; d < cols; d++) {
-                    size_t offset = (j + d) * q4_stride(k) + start / 2;
+                    size_t offset = (j + d) * q4_stride(k) + gstart / 2;
                     scale[d] = velta_decode(w->q4_scale[(j + d) * q4_groups(k) + g]);
                     for (size_t t = 0; t < len; t++) {
                         int byte = ((const uint8_t *)w->data)[offset + t / 2];
@@ -207,7 +220,7 @@ static const char *linear_q4(const kernel_call *c) {
                 for (size_t r = 0; r < rows; r++) {
                     float partial[COLS] = {0};
                     for (size_t t = 0; t < len; t++) {
-                        float a = velta_readf(x, (i + r) * k + start + t);
+                        float a = velta_readf(x, (i + r) * k + gstart + t);
                         for (size_t d = 0; d < COLS; d++) partial[d] += a * q[t][d];
                     }
                     for (size_t d = 0; d < cols; d++) total[r][d] += partial[d] * scale[d];
@@ -218,33 +231,48 @@ static const char *linear_q4(const kernel_call *c) {
                     velta_writef(c->out, (i + r) * n + j + d, affine(c->s, total[r][d], j + d));
         }
     }
+}
+
+static const char *linear_q4(const kernel_call *c) {
+    const tensor *w = &c->s->weight;
+    size_t n = w->dim[0], k = w->dim[1], work = c->out->count * k;
+    if (!c->out->count) return NULL;
+    size_t blocks = (n + 15) / 16;
+    velta_parallel_for(work >= 131072 ? c->threads : 1, blocks, linear_q4_work, (void *)c);
     return NULL;
 }
 
-static const char *linear(const kernel_call *c) {
-    if (c->s->weight.type == Q4) return linear_q4(c);
+static void linear_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const kernel_call *c = (const kernel_call *)arg;
     const tensor *x = c->in[0], *w = &c->s->weight;
-    size_t n = w->dim[0], k = w->dim[1], work = c->out->count * k;
-    PARALLEL
-    for (size_t i = 0; i < c->out->count; i++) {
+    size_t n = w->dim[0], k = w->dim[1];
+    for (size_t i = start; i < end; i++) {
         size_t row = (i / n) * k, col = (i % n) * k;
         float sum = 0;
         for (size_t t = 0; t < k; t++) sum += velta_readf(x, row + t) * weight(w, col + t);
         velta_writef(c->out, i, affine(c->s, sum, i % n));
     }
+}
+
+static const char *linear(const kernel_call *c) {
+    if (c->s->weight.type == Q4) return linear_q4(c);
+    size_t k = c->s->weight.dim[1], work = c->out->count * k;
+    velta_parallel_for(work >= 131072 ? c->threads : 1, c->out->count, linear_work, (void *)c);
     return NULL;
 }
 
-static const char *windows(const kernel_call *c) {
+static void windows_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const kernel_call *c = (const kernel_call *)arg;
     const step *s = c->s;
     const tensor *x = c->in[0], *w = &s->weight;
     tensor *y = c->out;
     size_t h = x->dim[2], b = x->dim[3], oh = y->dim[2], ow = y->dim[3];
     size_t kh = s->kernel[0], kw = s->kernel[1];
     bool pool = s->op == POOL;
-    size_t channels = pool ? 1 : w->dim[1], work = y->count * channels * kh * kw;
-    PARALLEL
-    for (size_t i = 0; i < y->count; i++) {
+    size_t channels = pool ? 1 : w->dim[1];
+    for (size_t i = start; i < end; i++) {
         size_t oc = i / (oh * ow), ic = pool ? oc : oc / (y->dim[1] / s->groups) * channels;
         size_t top = i / ow % oh * s->stride[0] - s->padding[0],
                left = i % ow * s->stride[1] - s->padding[2];
@@ -263,20 +291,29 @@ static const char *windows(const kernel_call *c) {
                 }
         velta_writef(y, i, pool ? sum : affine(s, sum, oc));
     }
+}
+
+static const char *windows(const kernel_call *c) {
+    const step *s = c->s;
+    bool pool = s->op == POOL;
+    size_t channels = pool ? 1 : s->weight.dim[1];
+    size_t work = c->out->count * channels * s->kernel[0] * s->kernel[1];
+    velta_parallel_for(work >= 131072 ? c->threads : 1, c->out->count, windows_work, (void *)c);
     return NULL;
 }
 
-static const char *reduce(const kernel_call *c) {
+static void reduce_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const kernel_call *c = (const kernel_call *)arg;
     const tensor *x = c->in[0];
     const step *s = c->s;
     bool avg = s->op == GLOBAL_AVG, layer = s->op == LAYERNORM;
-    size_t n = avg ? x->dim[2] * x->dim[3] : x->dim[x->rank - 1], work = x->count;
-    PARALLEL
-    for (size_t row = 0; row < work / n; row++) {
-        size_t start = row * n;
+    size_t n = avg ? x->dim[2] * x->dim[3] : x->dim[x->rank - 1];
+    for (size_t row = start; row < end; row++) {
+        size_t rstart = row * n;
         float mean = 0;
         if (avg || layer) {
-            for (size_t i = 0; i < n; i++) mean += velta_readf(x, start + i);
+            for (size_t i = 0; i < n; i++) mean += velta_readf(x, rstart + i);
             mean /= (float)n;
         }
         if (avg) {
@@ -285,36 +322,42 @@ static const char *reduce(const kernel_call *c) {
         }
         float sum = 0;
         for (size_t i = 0; i < n; i++) {
-            float v = velta_readf(x, start + i);
+            float v = velta_readf(x, rstart + i);
             if (layer) v -= mean;
             sum += v * v;
         }
         float rms = sqrtf(sum / (float)n + s->eps), inv = 1 / rms;
         for (size_t i = 0; i < n; i++) {
-            float v = velta_readf(x, start + i);
+            float v = velta_readf(x, rstart + i);
             if (layer) v -= mean;
             v = layer && x->type == F32 ? v / rms : v * inv;
             if (s->weight.data) v *= ((const float *)s->weight.data)[i];
-            velta_writef(c->out, start + i, affine(s, v, i));
+            velta_writef(c->out, rstart + i, affine(s, v, i));
         }
     }
+}
+
+static const char *reduce(const kernel_call *c) {
+    const tensor *x = c->in[0];
+    bool avg = c->s->op == GLOBAL_AVG;
+    size_t n = avg ? x->dim[2] * x->dim[3] : x->dim[x->rank - 1], work = x->count;
+    velta_parallel_for(work >= 131072 ? c->threads : 1, work / n, reduce_work, (void *)c);
     return NULL;
 }
 
-static const char *attention(const kernel_call *c) {
+typedef struct {
+    const kernel_call *c;
+    tensor scores;
+} attn_job;
+
+static void attention_work(size_t start, size_t end, int tid, void *arg) {
+    const attn_job *job = (const attn_job *)arg;
+    const kernel_call *c = job->c;
     const step *s = c->s;
     const tensor *q = c->in[0], *k = c->in[1], *v = c->in[2];
     size_t t = q->dim[2], d = q->dim[3], n = k->dim[2], dv = v->dim[3];
-    tensor scores = *q;
-    scores.dim[3] = n;
-    scores.count = q->dim[1] * t * n;
-    size_t work = scores.count * (d + dv);
-    PARALLEL
-    for (size_t row = 0; row < q->dim[1] * t; row++) {
-        float *a = c->scratch;
-#ifdef _OPENMP
-        a += omp_get_thread_num() * n;
-#endif
+    float *a = (float *)c->scratch + (size_t)tid * n;
+    for (size_t row = start; row < end; row++) {
         size_t kv = row / t / s->groups * n;
         float peak = -INFINITY;
         for (size_t j = 0; j < n; j++) {
@@ -324,7 +367,8 @@ static const char *attention(const kernel_call *c) {
             float z = dot * s->scale;
             if ((s->causal && j > row % t) ||
                 (s->n == 4 &&
-                 !((uint8_t *)c->in[3]->data)[velta_broadcast_index(c->in[3], &scores, row * n + j)]))
+                 !((uint8_t *)c->in[3]
+                       ->data)[velta_broadcast_index(c->in[3], &job->scores, row * n + j)]))
                 z += -INFINITY;
             a[j] = z;
             if (z > peak || isnan(z)) peak = z;
@@ -348,6 +392,16 @@ static const char *attention(const kernel_call *c) {
             velta_writef(c->out, row * dv + i, c->table ? dot * inv : dot);
         }
     }
+}
+
+static const char *attention(const kernel_call *c) {
+    const tensor *q = c->in[0], *k = c->in[1], *v = c->in[2];
+    size_t t = q->dim[2], d = q->dim[3], n = k->dim[2], dv = v->dim[3];
+    attn_job job = {.c = c, .scores = *q};
+    job.scores.dim[3] = n;
+    job.scores.count = q->dim[1] * t * n;
+    size_t work = job.scores.count * (d + dv);
+    velta_parallel_for(work >= 131072 ? c->threads : 1, q->dim[1] * t, attention_work, &job);
     return NULL;
 }
 

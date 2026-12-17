@@ -5,16 +5,12 @@
 // Nothing here adds or multiplies two values, so both modes share it unchanged.
 
 #include "arm64.h"
+#include "../../runtime/pool.h"
 #include <arm_neon.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-#ifdef _OPENMP
-#include <omp.h>
-#define OMP(...) _Pragma(#__VA_ARGS__)
-#else
-#define OMP(...)
-#endif
 
 // ---------------------------------------------------------------------------
 // 4-lane BF16 conversion (arithmetic rule 2). Scalar helpers are in runtime/kernels.h.
@@ -76,14 +72,6 @@ static inline float32x4_t max_nan(float32x4_t best, float32x4_t v) {
 // ---------------------------------------------------------------------------
 
 static inline size_t min_size(size_t a, size_t b) { return a < b ? a : b; }
-
-static inline int thread_id(void) {
-#ifdef _OPENMP
-    return omp_get_thread_num();
-#else
-    return 0;
-#endif
-}
 
 // ---------------------------------------------------------------------------
 // Packing for the 4x16 microkernel: A as [k][4] rows, B as [k][16] columns

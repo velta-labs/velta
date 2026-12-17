@@ -228,9 +228,6 @@ velta_ctx *velta_ctx_create(const velta_program *p, const velta_ctx_options *opt
     int threads = opts->threads ? opts->threads : 1;
     velta_mode mode = opts->mode;
     velta_device device = opts->device;
-#ifndef _OPENMP
-    threads = 1;
-#endif
     velta_ctx *c = calloc(1, sizeof *c);
     if (!c) goto oom;
     c->p = p;

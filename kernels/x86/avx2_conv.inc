@@ -269,6 +269,156 @@ static void conv_store_spatial_16(tensor *y, size_t base, size_t nw, __m256 v0, 
     for (; i < nw; i++) velta_writef(y, base + i, tmp[i]);
 }
 
+typedef struct {
+    const kernel_call *c;
+    const tensor *x;
+    const tensor *w;
+    tensor *y;
+    const float *scale;
+    const float *bias;
+    const float *xf;
+    float *x_buf;
+    size_t hw, hw_pad, x_stride;
+    size_t c_in_g, c_out_g;
+    size_t oc_blocks, m_tile, m_blocks;
+    atomic_int oom;
+} x86_conv1x1_job;
+
+static void x86_conv1x1_decode_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const x86_conv1x1_job *j = (const x86_conv1x1_job *)arg;
+    const tensor *x = j->x;
+    float *x_buf = j->x_buf;
+    size_t hw = j->hw, hw_pad = j->hw_pad;
+    for (size_t ch = start; ch < end; ch++) {
+        float *dst = x_buf + ch * hw_pad;
+        x86_decode_slice(x, ch * hw, dst, hw);
+        for (size_t t = hw; t < hw_pad; t++) dst[t] = 0.0f;
+    }
+}
+
+static void x86_conv1x1_tasks_work(size_t start, size_t end, int tid, void *arg) {
+    x86_conv1x1_job *j = (x86_conv1x1_job *)arg;
+    const kernel_call *c = j->c;
+    const tensor *x = j->x, *w = j->w;
+    tensor *y = j->y;
+    const float *scale = j->scale, *bias = j->bias, *xf = j->xf;
+    size_t hw = j->hw, x_stride = j->x_stride;
+    size_t c_in_g = j->c_in_g, c_out_g = j->c_out_g;
+    size_t oc_blocks = j->oc_blocks, m_tile = j->m_tile, m_blocks = j->m_blocks;
+
+    _Alignas(64) float w_stack[256 * 6];
+    float *wp = w_stack;
+    if (c_in_g > 256) {
+        wp = x86_worker_buffer(c, tid, 0, c_in_g, 6 * sizeof(float), &j->oom);
+        if (!wp) return;
+    }
+    size_t last_gob = SIZE_MAX;
+
+    for (size_t task = start; task < end; task++) {
+        size_t g = task / (oc_blocks * m_blocks);
+        size_t rem = task % (oc_blocks * m_blocks);
+        size_t ob = rem / m_blocks;
+        size_t mb = rem % m_blocks;
+        size_t gob = g * oc_blocks + ob;
+        size_t oc0 = g * c_out_g + ob * 6;
+        size_t nr = (g + 1) * c_out_g - oc0 < 6 ? (g + 1) * c_out_g - oc0 : 6;
+        size_t ic0 = g * c_in_g;
+        size_t m0 = mb * m_tile;
+        size_t mc = hw - m0 < m_tile ? hw - m0 : m_tile;
+
+        if (gob != last_gob) {
+            if (w->type == Q8)
+                x86_pack_w6_q8((const int8_t *)w->data + oc0 * c_in_g, c_in_g, nr, wp);
+            else
+                x86_pack_a6_f32((const float *)w->data + oc0 * c_in_g, c_in_g, nr, c_in_g, wp);
+            last_gob = gob;
+        }
+
+        for (size_t ms = 0; ms < mc; ms += 16) {
+            size_t nw = mc - ms < 16 ? mc - ms : 16;
+            size_t pos = m0 + ms;
+            __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
+            __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
+            __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps();
+            __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps();
+            __m256 a40 = _mm256_setzero_ps(), a41 = _mm256_setzero_ps();
+            __m256 a50 = _mm256_setzero_ps(), a51 = _mm256_setzero_ps();
+
+            if (xf) {
+                const float *xp = xf + ic0 * x_stride + pos;
+                const float *wcur = wp;
+                for (size_t ic = 0; ic < c_in_g; ic++, xp += x_stride, wcur += 6) {
+                    __m256 xv0 = _mm256_loadu_ps(xp);
+                    __m256 xv1 = _mm256_loadu_ps(xp + 8);
+                    __m256 wv;
+                    wv = _mm256_broadcast_ss(wcur + 0);
+                    a00 = X86_MADD(xv0, wv, a00);
+                    a01 = X86_MADD(xv1, wv, a01);
+                    wv = _mm256_broadcast_ss(wcur + 1);
+                    a10 = X86_MADD(xv0, wv, a10);
+                    a11 = X86_MADD(xv1, wv, a11);
+                    wv = _mm256_broadcast_ss(wcur + 2);
+                    a20 = X86_MADD(xv0, wv, a20);
+                    a21 = X86_MADD(xv1, wv, a21);
+                    wv = _mm256_broadcast_ss(wcur + 3);
+                    a30 = X86_MADD(xv0, wv, a30);
+                    a31 = X86_MADD(xv1, wv, a31);
+                    wv = _mm256_broadcast_ss(wcur + 4);
+                    a40 = X86_MADD(xv0, wv, a40);
+                    a41 = X86_MADD(xv1, wv, a41);
+                    wv = _mm256_broadcast_ss(wcur + 5);
+                    a50 = X86_MADD(xv0, wv, a50);
+                    a51 = X86_MADD(xv1, wv, a51);
+                }
+            } else {
+                _Alignas(32) float xtmp[16];
+                const float *wcur = wp;
+                for (size_t ic = 0; ic < c_in_g; ic++, wcur += 6) {
+                    __m256 xv0, xv1;
+                    size_t xoff = (ic0 + ic) * hw + pos;
+                    if (nw == 16) {
+                        xv0 = x86_load8(x, xoff);
+                        xv1 = x86_load8(x, xoff + 8);
+                    } else {
+                        x86_decode_slice(x, xoff, xtmp, nw);
+                        for (size_t t = nw; t < 16; t++) xtmp[t] = 0.0f;
+                        xv0 = _mm256_load_ps(xtmp);
+                        xv1 = _mm256_load_ps(xtmp + 8);
+                    }
+                    __m256 wv;
+                    wv = _mm256_broadcast_ss(wcur + 0);
+                    a00 = X86_MADD(xv0, wv, a00);
+                    a01 = X86_MADD(xv1, wv, a01);
+                    wv = _mm256_broadcast_ss(wcur + 1);
+                    a10 = X86_MADD(xv0, wv, a10);
+                    a11 = X86_MADD(xv1, wv, a11);
+                    wv = _mm256_broadcast_ss(wcur + 2);
+                    a20 = X86_MADD(xv0, wv, a20);
+                    a21 = X86_MADD(xv1, wv, a21);
+                    wv = _mm256_broadcast_ss(wcur + 3);
+                    a30 = X86_MADD(xv0, wv, a30);
+                    a31 = X86_MADD(xv1, wv, a31);
+                    wv = _mm256_broadcast_ss(wcur + 4);
+                    a40 = X86_MADD(xv0, wv, a40);
+                    a41 = X86_MADD(xv1, wv, a41);
+                    wv = _mm256_broadcast_ss(wcur + 5);
+                    a50 = X86_MADD(xv0, wv, a50);
+                    a51 = X86_MADD(xv1, wv, a51);
+                }
+            }
+            __m256 o0[6] = {a00, a10, a20, a30, a40, a50};
+            __m256 o1[6] = {a01, a11, a21, a31, a41, a51};
+            for (size_t r = 0; r < nr; r++) {
+                size_t oc = oc0 + r;
+                conv_store_spatial_16(y, oc * hw + pos, nw, o0[r], o1[r],
+                                      scale ? scale[oc] : 1.0f, scale != NULL,
+                                      bias ? bias[oc] : 0.0f, bias != NULL);
+            }
+        }
+    }
+}
+
 static const char *x86_conv_1x1(const kernel_call *c) {
     const step *s = c->s;
     const tensor *x = c->in[0], *w = &s->weight;
@@ -311,137 +461,139 @@ static const char *x86_conv_1x1(const kernel_call *c) {
     int run_threads = (c->threads > 1 && (work >= 65536 || (decode_x && total_elems >= 65536)))
                           ? c->threads
                           : 1;
-    (void)run_threads;
 
-    int oom = 0;
-#ifdef _OPENMP
-#pragma omp parallel num_threads(run_threads) if (run_threads > 1)
-#endif
-    {
-        if (decode_x) {
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-            for (size_t ch = 0; ch < total_c; ch++) {
-                float *dst = x_buf + ch * hw_pad;
-                x86_decode_slice(x, ch * hw, dst, hw);
-                for (size_t t = hw; t < hw_pad; t++) dst[t] = 0.0f;
+    x86_conv1x1_job job = {
+        .c = c,
+        .x = x,
+        .w = w,
+        .y = y,
+        .scale = scale,
+        .bias = bias,
+        .xf = xf,
+        .x_buf = x_buf,
+        .hw = hw,
+        .hw_pad = hw_pad,
+        .x_stride = x_stride,
+        .c_in_g = c_in_g,
+        .c_out_g = c_out_g,
+        .oc_blocks = oc_blocks,
+        .m_tile = m_tile,
+        .m_blocks = m_blocks,
+    };
+    atomic_init(&job.oom, 0);
+
+    if (decode_x) velta_parallel_for(run_threads, total_c, x86_conv1x1_decode_work, &job);
+    velta_parallel_for(run_threads, total_tasks, x86_conv1x1_tasks_work, &job);
+    return atomic_load_explicit(&job.oom, memory_order_relaxed) ? "Out of memory" : NULL;
+}
+
+typedef struct {
+    const tensor *x;
+    const tensor *w;
+    tensor *y;
+    const float *scale;
+    const float *bias;
+    float *ws_all;
+    float *b_global;
+    size_t H, W, ow;
+    size_t kh, kw, sh, sw, pt, pl;
+    size_t c_in_g, c_out_g, K, M;
+    size_t n_panels, m_blocks, n_chunks, m6_total, k_blocks;
+    size_t a_floats, b_floats, ws_floats;
+    int prepack_b;
+} x86_conv_im2col_job;
+
+static void x86_conv_prepack_b_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const x86_conv_im2col_job *j = (const x86_conv_im2col_job *)arg;
+    const tensor *w = j->w;
+    float *b_global = j->b_global;
+    size_t k_blocks = j->k_blocks, n_panels = j->n_panels;
+    size_t K = j->K, c_out_g = j->c_out_g;
+
+    for (size_t item = start; item < end; item++) {
+        size_t gp = item / k_blocks;
+        size_t kb = item % k_blocks;
+        size_t g = gp / n_panels;
+        size_t p = gp % n_panels;
+        size_t k0 = kb * GEMM_KC;
+        size_t kc = K - k0 < GEMM_KC ? K - k0 : GEMM_KC;
+        size_t n0 = g * c_out_g + p * 16;
+        size_t oc_g_end = (g + 1) * c_out_g;
+        size_t nc = oc_g_end - n0 < 16 ? oc_g_end - n0 : 16;
+        x86_pack_b16_panel(w, n0, nc, k0, K, kc, b_global + (gp * K + k0) * 16);
+    }
+}
+
+static void x86_conv_im2col_tasks_work(size_t start, size_t end, int tid, void *arg) {
+    const x86_conv_im2col_job *j = (const x86_conv_im2col_job *)arg;
+    const tensor *x = j->x, *w = j->w;
+    tensor *y = j->y;
+    const float *scale = j->scale, *bias = j->bias;
+    const float *b_global = j->b_global;
+    size_t H = j->H, W = j->W, ow = j->ow;
+    size_t kh = j->kh, kw = j->kw, sh = j->sh, sw = j->sw, pt = j->pt, pl = j->pl;
+    size_t c_in_g = j->c_in_g, c_out_g = j->c_out_g, K = j->K, M = j->M;
+    size_t n_panels = j->n_panels, m_blocks = j->m_blocks, n_chunks = j->n_chunks;
+    size_t m6_total = j->m6_total;
+    int prepack_b = j->prepack_b;
+
+    float *a_pack = j->ws_all + (size_t)tid * j->ws_floats;
+    float *b_pack = a_pack + j->a_floats;
+    float *c_acc = b_pack + j->b_floats;
+
+    for (size_t task = start; task < end; task++) {
+        size_t g = task / (m_blocks * n_chunks);
+        size_t rem = task % (m_blocks * n_chunks);
+        size_t mb = rem / n_chunks;
+        size_t nc_i = rem % n_chunks;
+
+        size_t m0 = (mb * m6_total) / m_blocks * 6;
+        size_t m1 = ((mb + 1) * m6_total) / m_blocks * 6;
+        if (m1 > M) m1 = M;
+        if (m0 >= m1) continue;
+        size_t mc = m1 - m0;
+        size_t mc_pad = (mc + 5) / 6 * 6;
+
+        size_t p0 = (nc_i * n_panels) / n_chunks;
+        size_t p1 = ((nc_i + 1) * n_panels) / n_chunks;
+        size_t p_cnt = p1 - p0;
+        if (!p_cnt) continue;
+
+        size_t ic0 = g * c_in_g;
+        size_t oc_g_end = (g + 1) * c_out_g;
+
+        for (size_t k0 = 0; k0 < K; k0 += GEMM_KC) {
+            size_t kc = K - k0 < GEMM_KC ? K - k0 : GEMM_KC;
+            for (size_t m = 0; m < mc; m += 6) {
+                size_t mr = mc - m < 6 ? mc - m : 6;
+                x86_pack_im2col_a6(x, ic0, H, W, kh, kw, sh, sw, pt, pl, ow, m0 + m, mr, k0, kc,
+                                   a_pack + m * kc);
+            }
+            int init = (k0 == 0);
+            for (size_t p = 0; p < p_cnt; p++) {
+                size_t n0 = g * c_out_g + (p0 + p) * 16;
+                size_t nc = oc_g_end - n0 < 16 ? oc_g_end - n0 : 16;
+                const float *bp;
+                if (prepack_b) {
+                    bp = b_global + ((g * n_panels + p0 + p) * K + k0) * 16;
+                } else {
+                    x86_pack_b16_panel(w, n0, nc, k0, K, kc, b_pack);
+                    bp = b_pack;
+                }
+                float *c_panel = c_acc + p * mc_pad * 16;
+                for (size_t m = 0; m < mc; m += 6) {
+                    size_t mr = mc - m < 6 ? mc - m : 6;
+                    gemm_mr16_packed(mr, kc, a_pack + m * kc, bp, c_panel + m * 16, 16, init);
+                }
             }
         }
-
-        _Alignas(64) float w_stack[256 * 6];
-        float *wp = w_stack;
-        if (c_in_g > 256) wp = x86_worker_buffer(c, 0, c_in_g, 6 * sizeof(float), &oom);
-        size_t last_gob = SIZE_MAX;
-
-#ifdef _OPENMP
-#pragma omp for schedule(static) nowait
-#endif
-        for (size_t task = 0; task < total_tasks; task++) {
-            if (!wp) continue;
-            size_t g = task / (oc_blocks * m_blocks);
-            size_t rem = task % (oc_blocks * m_blocks);
-            size_t ob = rem / m_blocks;
-            size_t mb = rem % m_blocks;
-            size_t gob = g * oc_blocks + ob;
-            size_t oc0 = g * c_out_g + ob * 6;
-            size_t nr = (g + 1) * c_out_g - oc0 < 6 ? (g + 1) * c_out_g - oc0 : 6;
-            size_t ic0 = g * c_in_g;
-            size_t m0 = mb * m_tile;
-            size_t mc = hw - m0 < m_tile ? hw - m0 : m_tile;
-
-            if (gob != last_gob) {
-                if (w->type == Q8)
-                    x86_pack_w6_q8((const int8_t *)w->data + oc0 * c_in_g, c_in_g, nr, wp);
-                else
-                    x86_pack_a6_f32((const float *)w->data + oc0 * c_in_g, c_in_g, nr, c_in_g, wp);
-                last_gob = gob;
-            }
-
-            for (size_t ms = 0; ms < mc; ms += 16) {
-                size_t nw = mc - ms < 16 ? mc - ms : 16;
-                size_t pos = m0 + ms;
-                __m256 a00 = _mm256_setzero_ps(), a01 = _mm256_setzero_ps();
-                __m256 a10 = _mm256_setzero_ps(), a11 = _mm256_setzero_ps();
-                __m256 a20 = _mm256_setzero_ps(), a21 = _mm256_setzero_ps();
-                __m256 a30 = _mm256_setzero_ps(), a31 = _mm256_setzero_ps();
-                __m256 a40 = _mm256_setzero_ps(), a41 = _mm256_setzero_ps();
-                __m256 a50 = _mm256_setzero_ps(), a51 = _mm256_setzero_ps();
-
-                if (xf) {
-                    const float *xp = xf + ic0 * x_stride + pos;
-                    const float *wcur = wp;
-                    for (size_t ic = 0; ic < c_in_g; ic++, xp += x_stride, wcur += 6) {
-                        __m256 xv0 = _mm256_loadu_ps(xp);
-                        __m256 xv1 = _mm256_loadu_ps(xp + 8);
-                        __m256 wv;
-                        wv = _mm256_broadcast_ss(wcur + 0);
-                        a00 = X86_MADD(xv0, wv, a00);
-                        a01 = X86_MADD(xv1, wv, a01);
-                        wv = _mm256_broadcast_ss(wcur + 1);
-                        a10 = X86_MADD(xv0, wv, a10);
-                        a11 = X86_MADD(xv1, wv, a11);
-                        wv = _mm256_broadcast_ss(wcur + 2);
-                        a20 = X86_MADD(xv0, wv, a20);
-                        a21 = X86_MADD(xv1, wv, a21);
-                        wv = _mm256_broadcast_ss(wcur + 3);
-                        a30 = X86_MADD(xv0, wv, a30);
-                        a31 = X86_MADD(xv1, wv, a31);
-                        wv = _mm256_broadcast_ss(wcur + 4);
-                        a40 = X86_MADD(xv0, wv, a40);
-                        a41 = X86_MADD(xv1, wv, a41);
-                        wv = _mm256_broadcast_ss(wcur + 5);
-                        a50 = X86_MADD(xv0, wv, a50);
-                        a51 = X86_MADD(xv1, wv, a51);
-                    }
-                } else {
-                    _Alignas(32) float xtmp[16];
-                    const float *wcur = wp;
-                    for (size_t ic = 0; ic < c_in_g; ic++, wcur += 6) {
-                        __m256 xv0, xv1;
-                        size_t xoff = (ic0 + ic) * hw + pos;
-                        if (nw == 16) {
-                            xv0 = x86_load8(x, xoff);
-                            xv1 = x86_load8(x, xoff + 8);
-                        } else {
-                            x86_decode_slice(x, xoff, xtmp, nw);
-                            for (size_t t = nw; t < 16; t++) xtmp[t] = 0.0f;
-                            xv0 = _mm256_load_ps(xtmp);
-                            xv1 = _mm256_load_ps(xtmp + 8);
-                        }
-                        __m256 wv;
-                        wv = _mm256_broadcast_ss(wcur + 0);
-                        a00 = X86_MADD(xv0, wv, a00);
-                        a01 = X86_MADD(xv1, wv, a01);
-                        wv = _mm256_broadcast_ss(wcur + 1);
-                        a10 = X86_MADD(xv0, wv, a10);
-                        a11 = X86_MADD(xv1, wv, a11);
-                        wv = _mm256_broadcast_ss(wcur + 2);
-                        a20 = X86_MADD(xv0, wv, a20);
-                        a21 = X86_MADD(xv1, wv, a21);
-                        wv = _mm256_broadcast_ss(wcur + 3);
-                        a30 = X86_MADD(xv0, wv, a30);
-                        a31 = X86_MADD(xv1, wv, a31);
-                        wv = _mm256_broadcast_ss(wcur + 4);
-                        a40 = X86_MADD(xv0, wv, a40);
-                        a41 = X86_MADD(xv1, wv, a41);
-                        wv = _mm256_broadcast_ss(wcur + 5);
-                        a50 = X86_MADD(xv0, wv, a50);
-                        a51 = X86_MADD(xv1, wv, a51);
-                    }
-                }
-                __m256 o0[6] = {a00, a10, a20, a30, a40, a50};
-                __m256 o1[6] = {a01, a11, a21, a31, a41, a51};
-                for (size_t r = 0; r < nr; r++) {
-                    size_t oc = oc0 + r;
-                    conv_store_spatial_16(y, oc * hw + pos, nw, o0[r], o1[r],
-                                          scale ? scale[oc] : 1.0f, scale != NULL,
-                                          bias ? bias[oc] : 0.0f, bias != NULL);
-                }
-            }
+        for (size_t p = 0; p < p_cnt; p++) {
+            size_t n0 = g * c_out_g + (p0 + p) * 16;
+            size_t nc = oc_g_end - n0 < 16 ? oc_g_end - n0 : 16;
+            x86_conv_store_c16(y, M, m0, mc, n0, nc, c_acc + p * mc_pad * 16, scale, bias);
         }
     }
-    return oom ? "Out of memory" : NULL;
 }
 
 static const char *x86_conv_im2col(const kernel_call *c) {
@@ -488,93 +640,41 @@ static const char *x86_conv_im2col(const kernel_call *c) {
     float *b_global = prepack_b ? (ws_all + thread_floats) : NULL;
     size_t k_blocks = (K + GEMM_KC - 1) / GEMM_KC;
 
-#ifdef _OPENMP
-#pragma omp parallel num_threads(run_threads) if (run_threads > 1)
-#endif
-    {
-        if (prepack_b) {
-            size_t pack_items = total_panels * k_blocks;
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-            for (size_t item = 0; item < pack_items; item++) {
-                size_t gp = item / k_blocks;
-                size_t kb = item % k_blocks;
-                size_t g = gp / n_panels;
-                size_t p = gp % n_panels;
-                size_t k0 = kb * GEMM_KC;
-                size_t kc = K - k0 < GEMM_KC ? K - k0 : GEMM_KC;
-                size_t n0 = g * c_out_g + p * 16;
-                size_t oc_g_end = (g + 1) * c_out_g;
-                size_t nc = oc_g_end - n0 < 16 ? oc_g_end - n0 : 16;
-                x86_pack_b16_panel(w, n0, nc, k0, K, kc, b_global + (gp * K + k0) * 16);
-            }
-        }
+    x86_conv_im2col_job job = {
+        .x = x,
+        .w = w,
+        .y = y,
+        .scale = scale,
+        .bias = bias,
+        .ws_all = ws_all,
+        .b_global = b_global,
+        .H = H,
+        .W = W,
+        .ow = ow,
+        .kh = kh,
+        .kw = kw,
+        .sh = sh,
+        .sw = sw,
+        .pt = pt,
+        .pl = pl,
+        .c_in_g = c_in_g,
+        .c_out_g = c_out_g,
+        .K = K,
+        .M = M,
+        .n_panels = n_panels,
+        .m_blocks = m_blocks,
+        .n_chunks = n_chunks,
+        .m6_total = m6_total,
+        .k_blocks = k_blocks,
+        .a_floats = a_floats,
+        .b_floats = b_floats,
+        .ws_floats = ws_floats,
+        .prepack_b = prepack_b,
+    };
 
-        int tid = 0;
-#ifdef _OPENMP
-        tid = omp_get_thread_num();
-#endif
-        float *a_pack = ws_all + (size_t)tid * ws_floats;
-        float *b_pack = a_pack + a_floats;
-        float *c_acc = b_pack + b_floats;
-
-#ifdef _OPENMP
-#pragma omp for schedule(static) nowait
-#endif
-        for (size_t task = 0; task < total_tasks; task++) {
-            size_t g = task / (m_blocks * n_chunks);
-            size_t rem = task % (m_blocks * n_chunks);
-            size_t mb = rem / n_chunks;
-            size_t nc_i = rem % n_chunks;
-
-            size_t m0 = (mb * m6_total) / m_blocks * 6;
-            size_t m1 = ((mb + 1) * m6_total) / m_blocks * 6;
-            if (m1 > M) m1 = M;
-            if (m0 >= m1) continue;
-            size_t mc = m1 - m0;
-            size_t mc_pad = (mc + 5) / 6 * 6;
-
-            size_t p0 = (nc_i * n_panels) / n_chunks;
-            size_t p1 = ((nc_i + 1) * n_panels) / n_chunks;
-            size_t p_cnt = p1 - p0;
-            if (!p_cnt) continue;
-
-            size_t ic0 = g * c_in_g;
-            size_t oc_g_end = (g + 1) * c_out_g;
-
-            for (size_t k0 = 0; k0 < K; k0 += GEMM_KC) {
-                size_t kc = K - k0 < GEMM_KC ? K - k0 : GEMM_KC;
-                for (size_t m = 0; m < mc; m += 6) {
-                    size_t mr = mc - m < 6 ? mc - m : 6;
-                    x86_pack_im2col_a6(x, ic0, H, W, kh, kw, sh, sw, pt, pl, ow, m0 + m, mr, k0, kc,
-                                       a_pack + m * kc);
-                }
-                int init = (k0 == 0);
-                for (size_t p = 0; p < p_cnt; p++) {
-                    size_t n0 = g * c_out_g + (p0 + p) * 16;
-                    size_t nc = oc_g_end - n0 < 16 ? oc_g_end - n0 : 16;
-                    const float *bp;
-                    if (prepack_b) {
-                        bp = b_global + ((g * n_panels + p0 + p) * K + k0) * 16;
-                    } else {
-                        x86_pack_b16_panel(w, n0, nc, k0, K, kc, b_pack);
-                        bp = b_pack;
-                    }
-                    float *c_panel = c_acc + p * mc_pad * 16;
-                    for (size_t m = 0; m < mc; m += 6) {
-                        size_t mr = mc - m < 6 ? mc - m : 6;
-                        gemm_mr16_packed(mr, kc, a_pack + m * kc, bp, c_panel + m * 16, 16, init);
-                    }
-                }
-            }
-            for (size_t p = 0; p < p_cnt; p++) {
-                size_t n0 = g * c_out_g + (p0 + p) * 16;
-                size_t nc = oc_g_end - n0 < 16 ? oc_g_end - n0 : 16;
-                x86_conv_store_c16(y, M, m0, mc, n0, nc, c_acc + p * mc_pad * 16, scale, bias);
-            }
-        }
-    }
+    if (prepack_b)
+        velta_parallel_for(run_threads, total_panels * k_blocks, x86_conv_prepack_b_work, &job);
+    velta_parallel_for(run_threads, total_tasks, x86_conv_im2col_tasks_work, &job);
     return NULL;
 }
 
@@ -590,8 +690,8 @@ static const char *x86_conv(const kernel_call *c) {
 // DEPTHWISE CONV2D (X2: 8-channel SIMD for W <= 14, spatial SIMD otherwise)
 // ---------------------------------------------------------------------------
 
-static void depthwise_1ch_channel(const kernel_call *c, size_t ch, size_t klen, size_t w_pad,
-                                  size_t row_bytes, int *oom) {
+static void depthwise_1ch_channel(const kernel_call *c, int tid, size_t ch, size_t klen,
+                                  size_t w_pad, size_t row_bytes, atomic_int *oom) {
     const step *s = c->s;
     const tensor *x = c->in[0], *w = &s->weight;
     tensor *y = c->out;
@@ -604,7 +704,7 @@ static void depthwise_1ch_channel(const kernel_call *c, size_t ch, size_t klen, 
     float wv[64];
     float *wt = wv;
     if (klen > 64) {
-        wt = x86_worker_buffer(c, 0, klen, sizeof(float), oom);
+        wt = x86_worker_buffer(c, tid, 0, klen, sizeof(float), oom);
         if (!wt) return;
     }
     if (w->type == Q8) {
@@ -617,7 +717,7 @@ static void depthwise_1ch_channel(const kernel_call *c, size_t ch, size_t klen, 
     _Alignas(32) float rbuf_s[4096];
     float *rbuf = rbuf_s;
     if (row_bytes > sizeof rbuf_s) {
-        rbuf = x86_worker_buffer(c, 1, row_bytes, 1, oom);
+        rbuf = x86_worker_buffer(c, tid, 1, row_bytes, 1, oom);
         if (!rbuf) return;
     }
     float *zero_row_ptr = rbuf + kh * w_pad;
@@ -626,7 +726,7 @@ static void depthwise_1ch_channel(const kernel_call *c, size_t ch, size_t klen, 
     size_t slot_ir_s[32];
     size_t *slot_ir = slot_ir_s;
     if (kh > 32) {
-        slot_ir = x86_worker_buffer(c, 2, kh, sizeof(size_t), oom);
+        slot_ir = x86_worker_buffer(c, tid, 2, kh, sizeof(size_t), oom);
         if (!slot_ir) return;
     }
     for (size_t k = 0; k < kh; k++) slot_ir[k] = SIZE_MAX;
@@ -634,7 +734,7 @@ static void depthwise_1ch_channel(const kernel_call *c, size_t ch, size_t klen, 
     const float *rptr_s[32];
     const float **rptr = rptr_s;
     if (kh > 32) {
-        rptr = x86_worker_buffer(c, 3, kh, sizeof(const float *), oom);
+        rptr = x86_worker_buffer(c, tid, 3, kh, sizeof(const float *), oom);
         if (!rptr) return;
     }
 
@@ -768,8 +868,8 @@ static void depthwise_1ch_channel(const kernel_call *c, size_t ch, size_t klen, 
     }
 }
 
-static void depthwise_8ch_group(const kernel_call *c, size_t ch0, size_t klen, size_t w_pad,
-                                size_t row_bytes, int *oom) {
+static void depthwise_8ch_group(const kernel_call *c, int tid, size_t ch0, size_t klen,
+                                size_t w_pad, size_t row_bytes, atomic_int *oom) {
     const step *s = c->s;
     const tensor *x = c->in[0], *w = &s->weight;
     tensor *y = c->out;
@@ -782,7 +882,7 @@ static void depthwise_8ch_group(const kernel_call *c, size_t ch0, size_t klen, s
     _Alignas(32) float wv[64 * 8];
     float *wt = wv;
     if (klen > 64) {
-        wt = x86_worker_buffer(c, 0, klen, 8 * sizeof(float), oom);
+        wt = x86_worker_buffer(c, tid, 0, klen, 8 * sizeof(float), oom);
         if (!wt) return;
     }
     x86_pack_dw8_weights(w, ch0, klen, wt);
@@ -790,7 +890,7 @@ static void depthwise_8ch_group(const kernel_call *c, size_t ch0, size_t klen, s
     _Alignas(32) float rbuf_s[4096];
     float *rbuf = rbuf_s;
     if (row_bytes > sizeof rbuf_s) {
-        rbuf = x86_worker_buffer(c, 1, row_bytes, 1, oom);
+        rbuf = x86_worker_buffer(c, tid, 1, row_bytes, 1, oom);
         if (!rbuf) return;
     }
     float *zero_row_ptr = rbuf + kh * w_pad * 8;
@@ -799,7 +899,7 @@ static void depthwise_8ch_group(const kernel_call *c, size_t ch0, size_t klen, s
     size_t slot_ir_s[32];
     size_t *slot_ir = slot_ir_s;
     if (kh > 32) {
-        slot_ir = x86_worker_buffer(c, 2, kh, sizeof(size_t), oom);
+        slot_ir = x86_worker_buffer(c, tid, 2, kh, sizeof(size_t), oom);
         if (!slot_ir) return;
     }
     for (size_t k = 0; k < kh; k++) slot_ir[k] = SIZE_MAX;
@@ -807,7 +907,7 @@ static void depthwise_8ch_group(const kernel_call *c, size_t ch0, size_t klen, s
     const float *rptr_s[32];
     const float **rptr = rptr_s;
     if (kh > 32) {
-        rptr = x86_worker_buffer(c, 3, kh, sizeof(const float *), oom);
+        rptr = x86_worker_buffer(c, tid, 3, kh, sizeof(const float *), oom);
         if (!rptr) return;
     }
 
@@ -904,6 +1004,27 @@ static void depthwise_8ch_group(const kernel_call *c, size_t ch0, size_t klen, s
     }
 }
 
+typedef struct {
+    const kernel_call *c;
+    size_t ch_base;
+    size_t klen;
+    size_t w_pad;
+    size_t row_bytes;
+    atomic_int *oom;
+} x86_depthwise_job;
+
+static void x86_depthwise_8ch_work(size_t start, size_t end, int tid, void *arg) {
+    const x86_depthwise_job *j = (const x86_depthwise_job *)arg;
+    for (size_t cg = start; cg < end; cg++)
+        depthwise_8ch_group(j->c, tid, cg * 8, j->klen, j->w_pad, j->row_bytes, j->oom);
+}
+
+static void x86_depthwise_1ch_work(size_t start, size_t end, int tid, void *arg) {
+    const x86_depthwise_job *j = (const x86_depthwise_job *)arg;
+    for (size_t ch = start; ch < end; ch++)
+        depthwise_1ch_channel(j->c, tid, j->ch_base + ch, j->klen, j->w_pad, j->row_bytes, j->oom);
+}
+
 static const char *x86_depthwise(const kernel_call *c) {
     const step *s = c->s;
     const tensor *x = c->in[0];
@@ -915,9 +1036,9 @@ static const char *x86_depthwise(const kernel_call *c) {
     if (!velta_mul_size(kh, kw, &klen)) return "Out of memory";
     size_t work = y->count * klen;
     int run_threads = (c->threads > 1 && work >= 32768) ? c->threads : 1;
-    (void)run_threads;
 
-    int oom = 0;
+    atomic_int oom;
+    atomic_init(&oom, 0);
     if (W <= 14 && C >= 8) {
         size_t w_pad8, row_bytes8, w_pad1 = 0, row_bytes1 = 0;
         if (!x86_row_buffer_size8(s, W, ow, &w_pad8, &row_bytes8)) return "Out of memory";
@@ -925,29 +1046,18 @@ static const char *x86_depthwise(const kernel_call *c) {
         size_t c_groups = c_vec / 8;
         if (c_vec < C && !x86_row_buffer_size(s, W, ow, &w_pad1, &row_bytes1))
             return "Out of memory";
-#ifdef _OPENMP
-#pragma omp parallel num_threads(run_threads) if (run_threads > 1)
-#endif
-        {
-#ifdef _OPENMP
-#pragma omp for schedule(static) nowait
-#endif
-            for (size_t cg = 0; cg < c_groups; cg++)
-                depthwise_8ch_group(c, cg * 8, klen, w_pad8, row_bytes8, &oom);
-#ifdef _OPENMP
-#pragma omp for schedule(static) nowait
-#endif
-            for (size_t ch = c_vec; ch < C; ch++)
-                depthwise_1ch_channel(c, ch, klen, w_pad1, row_bytes1, &oom);
+        x86_depthwise_job job8 = {c, 0, klen, w_pad8, row_bytes8, &oom};
+        velta_parallel_for(run_threads, c_groups, x86_depthwise_8ch_work, &job8);
+        if (c_vec < C) {
+            x86_depthwise_job job1 = {c, c_vec, klen, w_pad1, row_bytes1, &oom};
+            velta_parallel_for(run_threads, C - c_vec, x86_depthwise_1ch_work, &job1);
         }
-        return oom ? "Out of memory" : NULL;
+        return atomic_load_explicit(&oom, memory_order_relaxed) ? "Out of memory" : NULL;
     }
 
     size_t w_pad, row_bytes;
     if (!x86_row_buffer_size(s, W, ow, &w_pad, &row_bytes)) return "Out of memory";
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(run_threads) if (run_threads > 1)
-#endif
-    for (size_t ch = 0; ch < C; ch++) depthwise_1ch_channel(c, ch, klen, w_pad, row_bytes, &oom);
-    return oom ? "Out of memory" : NULL;
+    x86_depthwise_job job1 = {c, 0, klen, w_pad, row_bytes, &oom};
+    velta_parallel_for(run_threads, C, x86_depthwise_1ch_work, &job1);
+    return atomic_load_explicit(&oom, memory_order_relaxed) ? "Out of memory" : NULL;
 }

@@ -56,22 +56,13 @@ static inline void x86_decode_slice(const tensor *x, size_t offset, float *dst, 
 }
 
 // Reuse each worker's largest temporary buffers across steps and runs.
-static inline void *x86_worker_buffer(const kernel_call *c, int slot, size_t count,
-                                      size_t width, int *oom) {
-    int tid = 0;
-#ifdef _OPENMP
-    tid = omp_get_thread_num();
-#endif
+static inline void *x86_worker_buffer(const kernel_call *c, int tid, int slot, size_t count,
+                                      size_t width, atomic_int *oom) {
     size_t bytes;
     void *p = velta_mul_size(count, width, &bytes)
                   ? velta_reserve(&c->workers[tid].slot[slot], bytes)
                   : NULL;
-    if (!p) {
-#ifdef _OPENMP
-#pragma omp atomic write
-#endif
-        *oom = 1;
-    }
+    if (!p) atomic_store_explicit(oom, 1, memory_order_relaxed);
     return p;
 }
 

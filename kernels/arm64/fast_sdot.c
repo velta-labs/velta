@@ -282,32 +282,25 @@ static inline int32_t sdot_unpack_q4_group_tail(const uint8_t *restrict p, size_
 // Path A: M == 1 GEMV (direct streaming weights, zero B-packing overhead)
 // ---------------------------------------------------------------------------
 
-static const char *sdot_gemv_q8(const kernel_call *c, size_t N, size_t K) {
+typedef struct {
+    const kernel_call *c;
+    const int8_t *a_q;
+    const float *a_sc;
+    const int32_t *a_zp;
+    size_t N, K, ng, stride, n_full_g, rem;
+} sdot_gemv_job;
+
+static void sdot_gemv_q8_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const sdot_gemv_job *j = (const sdot_gemv_job *)arg;
+    const kernel_call *c = j->c;
     const step *s = c->s;
     const tensor *x = c->in[0], *w = &s->weight;
-    size_t ng = (K + SDOT_G - 1) / SDOT_G;
-    // Workspace: xf[K] + a_q[ng*64] + a_sc[ng] + a_zp[ng]
-    size_t f_q = (ng * SDOT_G + 3) / 4;
-    size_t total;
-    if (!velta_add_size(K, f_q, &total) || !velta_add_size(total, 2 * ng, &total))
-        return "Out of memory";
-    float *ws = velta_reserve_floats(c->aux, total);
-    if (!ws) return "Out of memory";
-    float *xf = ws;
-    float *a_sc = xf + K;
-    int32_t *a_zp = (int32_t *)(a_sc + ng);
-    int8_t *a_q = (int8_t *)(a_zp + ng);
-    decode(x, 0, K, xf);
-    if (!sdot_quant_row_f32(xf, K, a_q, a_sc, a_zp)) return velta_arm64_fast_linear(c);
-
-    const int8_t *wd = (const int8_t *)w->data;
-    const float *scale = w->scale, *bias = s->bias.data;
-    size_t n_full_g = K / SDOT_G, rem = K % SDOT_G;
-    size_t blocks = (N + 3) / 4;
-    int run = c->threads > 1 && N * K >= 65536 ? c->threads : 1;
-    (void)run;
-    OMP(omp parallel for schedule(static) num_threads(run) if (run > 1))
-    for (size_t nb = 0; nb < blocks; nb++) {
+    const int8_t *wd = (const int8_t *)w->data, *a_q = j->a_q;
+    const float *scale = w->scale, *bias = s->bias.data, *a_sc = j->a_sc;
+    const int32_t *a_zp = j->a_zp;
+    size_t N = j->N, K = j->K, n_full_g = j->n_full_g, rem = j->rem;
+    for (size_t nb = start; nb < end; nb++) {
         size_t n0 = nb * 4, nc = min_size(4, N - n0);
         int8x16_t ones = vdupq_n_s8(1);
         if (nc == 4) {
@@ -412,13 +405,11 @@ static const char *sdot_gemv_q8(const kernel_call *c, size_t N, size_t K) {
             }
         }
     }
-    return NULL;
 }
 
-static const char *sdot_gemv_q4(const kernel_call *c, size_t N, size_t K) {
-    const step *s = c->s;
-    const tensor *x = c->in[0], *w = &s->weight;
-    size_t ng = q4_groups(K), stride = q4_stride(K);
+static const char *sdot_gemv_q8(const kernel_call *c, size_t N, size_t K) {
+    const tensor *x = c->in[0];
+    size_t ng = (K + SDOT_G - 1) / SDOT_G;
     size_t f_q = (ng * SDOT_G + 3) / 4;
     size_t total;
     if (!velta_add_size(K, f_q, &total) || !velta_add_size(total, 2 * ng, &total))
@@ -431,16 +422,27 @@ static const char *sdot_gemv_q4(const kernel_call *c, size_t N, size_t K) {
     int8_t *a_q = (int8_t *)(a_zp + ng);
     decode(x, 0, K, xf);
     if (!sdot_quant_row_f32(xf, K, a_q, a_sc, a_zp)) return velta_arm64_fast_linear(c);
-
-    const uint8_t *wd = (const uint8_t *)w->data;
-    const uint16_t *wsc = w->q4_scale;
-    const float *bias = s->bias.data;
-    size_t n_full_g = K / SDOT_G, rem = K % SDOT_G;
     size_t blocks = (N + 3) / 4;
     int run = c->threads > 1 && N * K >= 65536 ? c->threads : 1;
-    (void)run;
-    OMP(omp parallel for schedule(static) num_threads(run) if (run > 1))
-    for (size_t nb = 0; nb < blocks; nb++) {
+    sdot_gemv_job job = {c, a_q, a_sc, a_zp, N, K, ng, 0, K / SDOT_G, K % SDOT_G};
+    velta_parallel_for(run, blocks, sdot_gemv_q8_work, &job);
+    return NULL;
+}
+
+static void sdot_gemv_q4_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const sdot_gemv_job *j = (const sdot_gemv_job *)arg;
+    const kernel_call *c = j->c;
+    const step *s = c->s;
+    const tensor *x = c->in[0], *w = &s->weight;
+    const uint8_t *wd = (const uint8_t *)w->data;
+    const uint16_t *wsc = w->q4_scale;
+    const float *bias = s->bias.data, *a_sc = j->a_sc;
+    const int8_t *a_q = j->a_q;
+    const int32_t *a_zp = j->a_zp;
+    size_t N = j->N, K = j->K, ng = j->ng, stride = j->stride;
+    size_t n_full_g = j->n_full_g, rem = j->rem;
+    for (size_t nb = start; nb < end; nb++) {
         size_t n0 = nb * 4, nc = min_size(4, N - n0);
         if (nc == 4) {
             const uint8_t *w0 = wd + (n0 + 0) * stride;
@@ -561,6 +563,27 @@ static const char *sdot_gemv_q4(const kernel_call *c, size_t N, size_t K) {
             }
         }
     }
+}
+
+static const char *sdot_gemv_q4(const kernel_call *c, size_t N, size_t K) {
+    const tensor *x = c->in[0];
+    size_t ng = q4_groups(K), stride = q4_stride(K);
+    size_t f_q = (ng * SDOT_G + 3) / 4;
+    size_t total;
+    if (!velta_add_size(K, f_q, &total) || !velta_add_size(total, 2 * ng, &total))
+        return "Out of memory";
+    float *ws = velta_reserve_floats(c->aux, total);
+    if (!ws) return "Out of memory";
+    float *xf = ws;
+    float *a_sc = xf + K;
+    int32_t *a_zp = (int32_t *)(a_sc + ng);
+    int8_t *a_q = (int8_t *)(a_zp + ng);
+    decode(x, 0, K, xf);
+    if (!sdot_quant_row_f32(xf, K, a_q, a_sc, a_zp)) return velta_arm64_fast_linear(c);
+    size_t blocks = (N + 3) / 4;
+    int run = c->threads > 1 && N * K >= 65536 ? c->threads : 1;
+    sdot_gemv_job job = {c, a_q, a_sc, a_zp, N, K, ng, stride, K / SDOT_G, K % SDOT_G};
+    velta_parallel_for(run, blocks, sdot_gemv_q4_work, &job);
     return NULL;
 }
 
@@ -857,56 +880,42 @@ static void sdot_decode_im2col_row(const tensor *x, const window *win, size_t ic
     }
 }
 
-static const char *sdot_gemm_run(const kernel_call *c, size_t M, size_t N, size_t K, size_t groups,
-                                 bool is_conv, const window *win) {
+typedef struct {
+    const kernel_call *c;
+    const window *win;
+    float *ws;
+    size_t M, N, K, m_tiles, n_panels, n_tiles, per;
+    bool is_conv;
+} sdot_gemm_job;
+
+static void sdot_gemm_work(size_t start, size_t end, int tid, void *arg) {
+    const sdot_gemm_job *j = (const sdot_gemm_job *)arg;
+    const kernel_call *c = j->c;
     const step *s = c->s;
     const tensor *x = c->in[0], *w = &s->weight;
     tensor *y = c->out;
-    bool is_q4 = w->type == Q4;
-    const float *scale = is_q4 ? NULL : w->scale;
-    const float *bias = s->bias.data;
+    const window *win = j->win;
+    bool is_conv = j->is_conv, is_q4 = w->type == Q4;
+    const float *scale = is_q4 ? NULL : w->scale, *bias = s->bias.data;
+    size_t M = j->M, N = j->N, K = j->K;
+    size_t m_tiles = j->m_tiles, n_panels = j->n_panels, n_tiles = j->n_tiles;
+    float *base = j->ws + (size_t)tid * j->per;
+    int8_t *a_q = (int8_t *)base;
+    float *a_sc = base + (SDOT_MC * SDOT_KC) / 4;
+    int32_t *a_zp = (int32_t *)(a_sc + SDOT_MC * SDOT_KC_GROUPS);
+    int8_t *b_q = (int8_t *)(a_zp + SDOT_MC * SDOT_KC_GROUPS);
+    int32_t *b_ws = (int32_t *)((float *)b_q + SDOT_KC_GROUPS * 256);
+    float *b_sc = (float *)(b_ws + SDOT_KC_GROUPS * 16);
+    float *row_f = b_sc + SDOT_KC_GROUPS * 16;
+    float *c_acc = row_f + SDOT_KC;
+    int32_t *row_bad = (int32_t *)(c_acc + SDOT_NP * SDOT_MC * 16);
 
-    size_t m_tiles = (M + SDOT_MC - 1) / SDOT_MC;
-    size_t n_panels = (N + 15) / 16;
-    size_t n_tiles = (n_panels + SDOT_NP - 1) / SDOT_NP;
-    size_t tasks = groups * m_tiles * n_tiles;
-    int run = c->threads > 1 && tasks > 1 && groups * M * N * K >= 65536 ? c->threads : 1;
-
-    // Per-thread scratch layout (all in float units, 4-byte aligned):
-    //   a_q:   SDOT_MC * SDOT_KC bytes         = SDOT_MC * SDOT_KC / 4 floats
-    //   a_sc:  SDOT_MC * SDOT_KC_GROUPS        floats
-    //   a_zp:  SDOT_MC * SDOT_KC_GROUPS        int32
-    //   b_q:   SDOT_KC_GROUPS * 1024 bytes     = SDOT_KC_GROUPS * 256 floats
-    //   b_ws:  SDOT_KC_GROUPS * 16             int32
-    //   b_sc:  SDOT_KC_GROUPS * 16             floats
-    //   row_f: SDOT_KC                         floats
-    //   c_acc: SDOT_NP * SDOT_MC * 16          floats
-    //   bad:   SDOT_MC                         int32
-    size_t per = (SDOT_MC * SDOT_KC) / 4 + 2 * SDOT_MC * SDOT_KC_GROUPS + SDOT_KC_GROUPS * 256 +
-                 2 * SDOT_KC_GROUPS * 16 + SDOT_KC + SDOT_NP * SDOT_MC * 16 + SDOT_MC;
-    size_t total;
-    if (!velta_mul_size(per, (size_t)run, &total)) return "Out of memory";
-    float *ws = velta_reserve_floats(c->aux, total);
-    if (!ws) return "Out of memory";
-
-    OMP(omp parallel for schedule(static) num_threads(run) if (run > 1))
-    for (size_t task = 0; task < tasks; task++) {
+    for (size_t task = start; task < end; task++) {
         size_t gi = task / (m_tiles * n_tiles);
         size_t rem_t = task % (m_tiles * n_tiles);
         size_t mt = rem_t / n_tiles, nt = rem_t % n_tiles;
         size_t m0 = mt * SDOT_MC, mc = min_size(SDOT_MC, M - m0);
         size_t p0 = nt * SDOT_NP, p_cnt = min_size(SDOT_NP, n_panels - p0);
-
-        float *base = ws + (size_t)thread_id() * per;
-        int8_t *a_q = (int8_t *)base;
-        float *a_sc = base + (SDOT_MC * SDOT_KC) / 4;
-        int32_t *a_zp = (int32_t *)(a_sc + SDOT_MC * SDOT_KC_GROUPS);
-        int8_t *b_q = (int8_t *)(a_zp + SDOT_MC * SDOT_KC_GROUPS);
-        int32_t *b_ws = (int32_t *)((float *)b_q + SDOT_KC_GROUPS * 256);
-        float *b_sc = (float *)(b_ws + SDOT_KC_GROUPS * 16);
-        float *row_f = b_sc + SDOT_KC_GROUPS * 16;
-        float *c_acc = row_f + SDOT_KC;
-        int32_t *row_bad = (int32_t *)(c_acc + SDOT_NP * SDOT_MC * 16);
         memset(row_bad, 0, mc * sizeof(int32_t));
         bool panel_bad[SDOT_NP] = {false};
 
@@ -992,14 +1001,32 @@ static const char *sdot_gemm_run(const kernel_call *c, size_t M, size_t N, size_
                     for (size_t j = 0; j < nc; j++)
                         velta_writef(y, (n_abs + j) * M + m0 + m, row[j]);
                 } else {
-                    size_t j = 0;
-                    for (; j + 4 <= nc; j += 4)
-                        store4(y, (m0 + m) * N + n_local + j, vld1q_f32(row + j));
-                    for (; j < nc; j++) velta_writef(y, (m0 + m) * N + n_local + j, row[j]);
+                    size_t col_i = 0;
+                    for (; col_i + 4 <= nc; col_i += 4)
+                        store4(y, (m0 + m) * N + n_local + col_i, vld1q_f32(row + col_i));
+                    for (; col_i < nc; col_i++)
+                        velta_writef(y, (m0 + m) * N + n_local + col_i, row[col_i]);
                 }
             }
         }
     }
+}
+
+static const char *sdot_gemm_run(const kernel_call *c, size_t M, size_t N, size_t K, size_t groups,
+                                 bool is_conv, const window *win) {
+    size_t m_tiles = (M + SDOT_MC - 1) / SDOT_MC;
+    size_t n_panels = (N + 15) / 16;
+    size_t n_tiles = (n_panels + SDOT_NP - 1) / SDOT_NP;
+    size_t tasks = groups * m_tiles * n_tiles;
+    int run = c->threads > 1 && tasks > 1 && groups * M * N * K >= 65536 ? c->threads : 1;
+    size_t per = (SDOT_MC * SDOT_KC) / 4 + 2 * SDOT_MC * SDOT_KC_GROUPS + SDOT_KC_GROUPS * 256 +
+                 2 * SDOT_KC_GROUPS * 16 + SDOT_KC + SDOT_NP * SDOT_MC * 16 + SDOT_MC;
+    size_t total;
+    if (!velta_mul_size(per, (size_t)run, &total)) return "Out of memory";
+    float *ws = velta_reserve_floats(c->aux, total);
+    if (!ws) return "Out of memory";
+    sdot_gemm_job job = {c, win, ws, M, N, K, m_tiles, n_panels, n_tiles, per, is_conv};
+    velta_parallel_for(run, tasks, sdot_gemm_work, &job);
     return NULL;
 }
 

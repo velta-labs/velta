@@ -756,69 +756,51 @@ static void vnni_fallback_conv_pixel(const kernel_call *c, size_t g, size_t pix,
 // LINEAR M=1: zero-pack 4-row vpdpbusd GEMV
 // ---------------------------------------------------------------------------
 
-static const char *vnni_linear_m1(const kernel_call *c, size_t K, size_t N) {
-    const step *s = c->s;
-    const tensor *x = c->in[0], *w = &s->weight;
-    tensor *y = c->out;
-    const int8_t *wd = (const int8_t *)w->data;
-    const float *scale = w->scale;
-    const float *bias = (const float *)s->bias.data;
+typedef struct {
+    const tensor *x;
+    const int8_t *wd;
+    const float *scale;
+    const float *bias;
+    tensor *y;
+    const uint8_t *a_q;
+    const float *a_sc;
+    const int32_t *a_zp;
+    size_t K, N, n_full, rem;
+} vnni_linear_m1_job;
 
-    size_t n_groups = (K + VNNI_G - 1u) / VNNI_G;
-    size_t n_full = K / VNNI_G;
-    size_t rem = K - n_full * VNNI_G;
-    size_t k_pad = n_groups * VNNI_G;
+static void vnni_linear_m1_fallback_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const vnni_linear_m1_job *j = (const vnni_linear_m1_job *)arg;
+    const tensor *x = j->x;
+    const int8_t *wd = j->wd;
+    const float *scale = j->scale, *bias = j->bias;
+    tensor *y = j->y;
+    size_t K = j->K;
 
-    _Alignas(64) uint8_t a_q_stack[4096];
-    _Alignas(64) float a_sc_stack[64];
-    _Alignas(64) int32_t a_zp_stack[64];
-    uint8_t *a_q = a_q_stack;
-    float *a_sc = a_sc_stack;
-    int32_t *a_zp = a_zp_stack;
-
-    if (k_pad > sizeof a_q_stack) {
-        size_t q_bytes = (k_pad + 63u) & ~(size_t)63u;
-        size_t f_bytes;
-        size_t total;
-        if (!velta_mul_size(n_groups, sizeof(float), &f_bytes)) return "Out of memory";
-        if (f_bytes > SIZE_MAX - 63u) return "Out of memory";
-        size_t f_pad = (f_bytes + 63u) & ~(size_t)63u;
-        if (!velta_add_size(q_bytes, f_pad, &total) || !velta_add_size(total, f_pad, &total))
-            return "Out of memory";
-        uint8_t *buf = (uint8_t *)velta_reserve(c->aux, total);
-        if (!buf) return "Out of memory";
-        a_q = buf;
-        a_sc = (float *)(buf + q_bytes);
-        a_zp = (int32_t *)(buf + q_bytes + f_pad);
+    for (size_t n = start; n < end; n++) {
+        float sum = 0.0f;
+        vnni_fallback_linear_row(x, wd, 0, K, n, 1, &sum);
+        if (scale) sum *= scale[n];
+        if (bias) sum += bias[n];
+        velta_writef(y, n, sum);
     }
+}
 
-    size_t work = N * K;
-    int run_threads = (c->threads > 1 && work >= 32768u) ? c->threads : 1;
-    (void)run_threads;
+static void vnni_linear_m1_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const vnni_linear_m1_job *j = (const vnni_linear_m1_job *)arg;
+    const int8_t *wd = j->wd;
+    const float *scale = j->scale, *bias = j->bias;
+    tensor *y = j->y;
+    const uint8_t *a_q = j->a_q;
+    const float *a_sc = j->a_sc;
+    const int32_t *a_zp = j->a_zp;
+    size_t K = j->K, N = j->N, n_full = j->n_full, rem = j->rem;
+    const __m256i ones = _mm256_set1_epi8(1);
 
-    if (__builtin_expect(!vnni_quant_row_slice_tensor(x, 0, K, a_q, a_sc, a_zp), 0)) {
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(run_threads) if (run_threads > 1)
-#endif
-        for (size_t n = 0; n < N; n++) {
-            float sum = 0.0f;
-            vnni_fallback_linear_row(x, wd, 0, K, n, 1, &sum);
-            if (scale) sum *= scale[n];
-            if (bias) sum += bias[n];
-            velta_writef(y, n, sum);
-        }
-        return NULL;
-    }
-
-    size_t n_blocks = (N + 3u) / 4u;
-
-#ifdef _OPENMP
-#pragma omp parallel for schedule(static) num_threads(run_threads) if (run_threads > 1)
-#endif
-    for (size_t nb = 0; nb < n_blocks; nb++) {
+    for (size_t nb = start; nb < end; nb++) {
         size_t n0 = nb * 4u;
         size_t nr = N - n0 < 4u ? N - n0 : 4u;
-        const __m256i ones = _mm256_set1_epi8(1);
 
         if (nr == 4) {
             const int8_t *w0 = wd + (n0 + 0) * K;
@@ -922,12 +904,214 @@ static const char *vnni_linear_m1(const kernel_call *c, size_t K, size_t N) {
             }
         }
     }
+}
+
+static const char *vnni_linear_m1(const kernel_call *c, size_t K, size_t N) {
+    const step *s = c->s;
+    const tensor *x = c->in[0], *w = &s->weight;
+    tensor *y = c->out;
+    const int8_t *wd = (const int8_t *)w->data;
+    const float *scale = w->scale;
+    const float *bias = (const float *)s->bias.data;
+
+    size_t n_groups = (K + VNNI_G - 1u) / VNNI_G;
+    size_t n_full = K / VNNI_G;
+    size_t rem = K - n_full * VNNI_G;
+    size_t k_pad = n_groups * VNNI_G;
+
+    _Alignas(64) uint8_t a_q_stack[4096];
+    _Alignas(64) float a_sc_stack[64];
+    _Alignas(64) int32_t a_zp_stack[64];
+    uint8_t *a_q = a_q_stack;
+    float *a_sc = a_sc_stack;
+    int32_t *a_zp = a_zp_stack;
+
+    if (k_pad > sizeof a_q_stack) {
+        size_t q_bytes = (k_pad + 63u) & ~(size_t)63u;
+        size_t f_bytes;
+        size_t total;
+        if (!velta_mul_size(n_groups, sizeof(float), &f_bytes)) return "Out of memory";
+        if (f_bytes > SIZE_MAX - 63u) return "Out of memory";
+        size_t f_pad = (f_bytes + 63u) & ~(size_t)63u;
+        if (!velta_add_size(q_bytes, f_pad, &total) || !velta_add_size(total, f_pad, &total))
+            return "Out of memory";
+        uint8_t *buf = (uint8_t *)velta_reserve(c->aux, total);
+        if (!buf) return "Out of memory";
+        a_q = buf;
+        a_sc = (float *)(buf + q_bytes);
+        a_zp = (int32_t *)(buf + q_bytes + f_pad);
+    }
+
+    size_t work = N * K;
+    int run_threads = (c->threads > 1 && work >= 32768u) ? c->threads : 1;
+    vnni_linear_m1_job job = {x, wd, scale, bias, y, a_q, a_sc, a_zp, K, N, n_full, rem};
+
+    if (__builtin_expect(!vnni_quant_row_slice_tensor(x, 0, K, a_q, a_sc, a_zp), 0)) {
+        velta_parallel_for(run_threads, N, vnni_linear_m1_fallback_work, &job);
+        return NULL;
+    }
+
+    size_t n_blocks = (N + 3u) / 4u;
+    velta_parallel_for(run_threads, n_blocks, vnni_linear_m1_work, &job);
     return NULL;
 }
 
 // ---------------------------------------------------------------------------
 // LINEAR (M >= 2): G=64 asymmetric u8 + on-the-fly 4x16 B-pack + KC=512
 // ---------------------------------------------------------------------------
+
+typedef struct {
+    const tensor *x;
+    const int8_t *wd;
+    const float *scale;
+    const float *bias;
+    tensor *y;
+    uint8_t *aux_mem;
+    uint8_t *a_q_global;
+    float *a_sc_global;
+    int32_t *a_zp_global;
+    uint8_t *row_bad_global;
+    size_t M, N, K;
+    size_t n_panels, m6_total, k_blocks, n_groups_total, k_pad;
+    size_t m_blocks, n_chunks;
+    size_t b_bytes, ws_wsum_bytes, c_bytes, ta_q_bytes, ta_f_bytes, t_bytes;
+    int p_outer;
+} vnni_linear_job;
+
+static void vnni_linear_prequant_a_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const vnni_linear_job *j = (const vnni_linear_job *)arg;
+    const tensor *x = j->x;
+    uint8_t *a_q_global = j->a_q_global;
+    float *a_sc_global = j->a_sc_global;
+    int32_t *a_zp_global = j->a_zp_global;
+    uint8_t *row_bad_global = j->row_bad_global;
+    size_t K = j->K, k_pad = j->k_pad, n_groups_total = j->n_groups_total;
+
+    for (size_t m = start; m < end; m++) {
+        int ok = vnni_quant_row_slice_tensor(x, m * K, K, a_q_global + m * k_pad,
+                                             a_sc_global + m * n_groups_total,
+                                             a_zp_global + m * n_groups_total);
+        row_bad_global[m] = (uint8_t)(!ok);
+    }
+}
+
+static void vnni_linear_tasks_work(size_t start, size_t end, int tid, void *arg) {
+    const vnni_linear_job *j = (const vnni_linear_job *)arg;
+    const tensor *x = j->x;
+    const int8_t *wd = j->wd;
+    const float *scale = j->scale, *bias = j->bias;
+    tensor *y = j->y;
+    const uint8_t *a_q_global = j->a_q_global;
+    const float *a_sc_global = j->a_sc_global;
+    const int32_t *a_zp_global = j->a_zp_global;
+    const uint8_t *row_bad_global = j->row_bad_global;
+    size_t M = j->M, N = j->N, K = j->K;
+    size_t n_panels = j->n_panels, m6_total = j->m6_total, k_blocks = j->k_blocks;
+    size_t n_groups_total = j->n_groups_total, k_pad = j->k_pad;
+    size_t m_blocks = j->m_blocks, n_chunks = j->n_chunks;
+    int p_outer = j->p_outer;
+
+    uint8_t *t_ws = j->aux_mem + (size_t)tid * j->t_bytes;
+    int8_t *b_pack = (int8_t *)t_ws;
+    int32_t *wsum = (int32_t *)(t_ws + j->b_bytes);
+    float *c_acc = (float *)(t_ws + j->b_bytes + j->ws_wsum_bytes);
+    uint8_t *ta_q = t_ws + j->b_bytes + j->ws_wsum_bytes + j->c_bytes;
+    float *ta_sc = (float *)(ta_q + j->ta_q_bytes);
+    int32_t *ta_zp = (int32_t *)(ta_q + j->ta_q_bytes + j->ta_f_bytes);
+    uint8_t *ta_bad = ta_q + j->ta_q_bytes + 2u * j->ta_f_bytes;
+
+    for (size_t task = start; task < end; task++) {
+        size_t mb = task / n_chunks;
+        size_t nc_i = task % n_chunks;
+        size_t m6_start = (mb * m6_total) / m_blocks;
+        size_t m6_end = ((mb + 1u) * m6_total) / m_blocks;
+        size_t m0 = m6_start * 6u;
+        size_t m1 = m6_end * 6u;
+        if (m1 > M) m1 = M;
+        if (m0 >= m1) continue;
+        size_t mc = m1 - m0;
+        size_t mc_pad = ((mc + 5u) / 6u) * 6u;
+
+        size_t p0 = (nc_i * n_panels) / n_chunks;
+        size_t p1 = ((nc_i + 1u) * n_panels) / n_chunks;
+        size_t p_cnt = p1 - p0;
+        if (!p_cnt) continue;
+
+        if (p_outer) {
+            for (size_t p = 0; p < p_cnt; p++) {
+                size_t n0 = (p0 + p) * 16u;
+                size_t nc = N - n0 < 16u ? N - n0 : 16u;
+                for (size_t kb = 0; kb < k_blocks; kb++) {
+                    size_t k0 = kb * VNNI_KC;
+                    size_t kc = K - k0 < VNNI_KC ? K - k0 : VNNI_KC;
+                    size_t ng_kc = (kc + VNNI_G - 1u) / VNNI_G;
+                    size_t last_glen = kc - (ng_kc - 1u) * VNNI_G;
+                    size_t last_k4 = (last_glen + 3u) / 4u;
+                    size_t g0 = kb * VNNI_KC_GROUPS;
+
+                    vnni_pack_b16_panel(wd, K, n0, nc, k0, kc, b_pack, wsum);
+                    int init = (kb == 0);
+                    for (size_t m = 0; m < mc; m += 6u) {
+                        size_t mr = mc - m < 6u ? mc - m : 6u;
+                        vnni_gemm_mr16_kc(
+                            mr, ng_kc, last_k4, a_q_global + (m0 + m) * k_pad + k0, k_pad,
+                            a_sc_global + (m0 + m) * n_groups_total + g0,
+                            a_zp_global + (m0 + m) * n_groups_total + g0, n_groups_total,
+                            b_pack, wsum, c_acc + m * 16u, init);
+                    }
+                }
+                for (size_t m = 0; m < mc; m++) {
+                    float *crow = c_acc + m * 16u;
+                    if (__builtin_expect(row_bad_global[m0 + m], 0))
+                        vnni_fallback_linear_row(x, wd, m0 + m, K, n0, nc, crow);
+                    x86_store_linear_row(y, (m0 + m) * N, n0, nc, crow, scale, bias);
+                }
+            }
+        } else {
+            memset(ta_bad, 0, mc);
+            for (size_t kb = 0; kb < k_blocks; kb++) {
+                size_t k0 = kb * VNNI_KC;
+                size_t kc = K - k0 < VNNI_KC ? K - k0 : VNNI_KC;
+                size_t ng_kc = (kc + VNNI_G - 1u) / VNNI_G;
+                size_t last_glen = kc - (ng_kc - 1u) * VNNI_G;
+                size_t last_k4 = (last_glen + 3u) / 4u;
+                for (size_t m = 0; m < mc; m++) {
+                    int ok = vnni_quant_row_slice_tensor(
+                        x, (m0 + m) * K + k0, kc, ta_q + m * VNNI_KC,
+                        ta_sc + m * VNNI_KC_GROUPS, ta_zp + m * VNNI_KC_GROUPS);
+                    if (!ok) ta_bad[m] = 1;
+                }
+                int init = (kb == 0);
+                for (size_t p = 0; p < p_cnt; p++) {
+                    size_t n0 = (p0 + p) * 16u;
+                    size_t nc = N - n0 < 16u ? N - n0 : 16u;
+                    vnni_pack_b16_panel(wd, K, n0, nc, k0, kc, b_pack, wsum);
+                    float *c_panel = c_acc + p * mc_pad * 16u;
+                    for (size_t m = 0; m < mc; m += 6u) {
+                        size_t mr = mc - m < 6u ? mc - m : 6u;
+                        vnni_gemm_mr16_kc(mr, ng_kc, last_k4, ta_q + m * VNNI_KC, VNNI_KC,
+                                          ta_sc + m * VNNI_KC_GROUPS,
+                                          ta_zp + m * VNNI_KC_GROUPS, VNNI_KC_GROUPS, b_pack,
+                                          wsum, c_panel + m * 16u, init);
+                    }
+                }
+            }
+            for (size_t m = 0; m < mc; m++) {
+                size_t row_off = (m0 + m) * N;
+                int is_bad = ta_bad[m];
+                for (size_t p = 0; p < p_cnt; p++) {
+                    size_t n0 = (p0 + p) * 16u;
+                    size_t nc = N - n0 < 16u ? N - n0 : 16u;
+                    float *crow = c_acc + (p * mc_pad + m) * 16u;
+                    if (__builtin_expect(is_bad, 0))
+                        vnni_fallback_linear_row(x, wd, m0 + m, K, n0, nc, crow);
+                    x86_store_linear_row(y, row_off, n0, nc, crow, scale, bias);
+                }
+            }
+        }
+    }
+}
 
 static const char *vnni_linear(const kernel_call *c) {
     const step *s = c->s;
@@ -1014,129 +1198,38 @@ static const char *vnni_linear(const kernel_call *c) {
     int32_t *a_zp_global = prequant_a ? (int32_t *)(a_q_global + aq_bytes + af_bytes) : NULL;
     uint8_t *row_bad_global = prequant_a ? (a_q_global + aq_bytes + 2u * af_bytes) : NULL;
 
-#ifdef _OPENMP
-#pragma omp parallel num_threads(run_threads) if (run_threads > 1)
-#endif
-    {
-        if (prequant_a) {
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-            for (size_t m = 0; m < M; m++) {
-                int ok = vnni_quant_row_slice_tensor(x, m * K, K, a_q_global + m * k_pad,
-                                                     a_sc_global + m * n_groups_total,
-                                                     a_zp_global + m * n_groups_total);
-                row_bad_global[m] = (uint8_t)(!ok);
-            }
-        }
+    vnni_linear_job job = {
+        .x = x,
+        .wd = wd,
+        .scale = scale,
+        .bias = bias,
+        .y = y,
+        .aux_mem = aux_mem,
+        .a_q_global = a_q_global,
+        .a_sc_global = a_sc_global,
+        .a_zp_global = a_zp_global,
+        .row_bad_global = row_bad_global,
+        .M = M,
+        .N = N,
+        .K = K,
+        .n_panels = n_panels,
+        .m6_total = m6_total,
+        .k_blocks = k_blocks,
+        .n_groups_total = n_groups_total,
+        .k_pad = k_pad,
+        .m_blocks = m_blocks,
+        .n_chunks = n_chunks,
+        .b_bytes = b_bytes,
+        .ws_wsum_bytes = ws_wsum_bytes,
+        .c_bytes = c_bytes,
+        .ta_q_bytes = ta_q_bytes,
+        .ta_f_bytes = ta_f_bytes,
+        .t_bytes = t_bytes,
+        .p_outer = p_outer,
+    };
 
-        int tid = 0;
-#ifdef _OPENMP
-        tid = omp_get_thread_num();
-#endif
-        uint8_t *t_ws = aux_mem + (size_t)tid * t_bytes;
-        int8_t *b_pack = (int8_t *)t_ws;
-        int32_t *wsum = (int32_t *)(t_ws + b_bytes);
-        float *c_acc = (float *)(t_ws + b_bytes + ws_wsum_bytes);
-        uint8_t *ta_q = t_ws + b_bytes + ws_wsum_bytes + c_bytes;
-        float *ta_sc = (float *)(ta_q + ta_q_bytes);
-        int32_t *ta_zp = (int32_t *)(ta_q + ta_q_bytes + ta_f_bytes);
-        uint8_t *ta_bad = ta_q + ta_q_bytes + 2u * ta_f_bytes;
-
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-        for (size_t task = 0; task < total_tasks; task++) {
-            size_t mb = task / n_chunks;
-            size_t nc_i = task % n_chunks;
-            size_t m6_start = (mb * m6_total) / m_blocks;
-            size_t m6_end = ((mb + 1u) * m6_total) / m_blocks;
-            size_t m0 = m6_start * 6u;
-            size_t m1 = m6_end * 6u;
-            if (m1 > M) m1 = M;
-            if (m0 >= m1) continue;
-            size_t mc = m1 - m0;
-            size_t mc_pad = ((mc + 5u) / 6u) * 6u;
-
-            size_t p0 = (nc_i * n_panels) / n_chunks;
-            size_t p1 = ((nc_i + 1u) * n_panels) / n_chunks;
-            size_t p_cnt = p1 - p0;
-            if (!p_cnt) continue;
-
-            if (p_outer) {
-                for (size_t p = 0; p < p_cnt; p++) {
-                    size_t n0 = (p0 + p) * 16u;
-                    size_t nc = N - n0 < 16u ? N - n0 : 16u;
-                    for (size_t kb = 0; kb < k_blocks; kb++) {
-                        size_t k0 = kb * VNNI_KC;
-                        size_t kc = K - k0 < VNNI_KC ? K - k0 : VNNI_KC;
-                        size_t ng_kc = (kc + VNNI_G - 1u) / VNNI_G;
-                        size_t last_glen = kc - (ng_kc - 1u) * VNNI_G;
-                        size_t last_k4 = (last_glen + 3u) / 4u;
-                        size_t g0 = kb * VNNI_KC_GROUPS;
-
-                        vnni_pack_b16_panel(wd, K, n0, nc, k0, kc, b_pack, wsum);
-                        int init = (kb == 0);
-                        for (size_t m = 0; m < mc; m += 6u) {
-                            size_t mr = mc - m < 6u ? mc - m : 6u;
-                            vnni_gemm_mr16_kc(
-                                mr, ng_kc, last_k4, a_q_global + (m0 + m) * k_pad + k0, k_pad,
-                                a_sc_global + (m0 + m) * n_groups_total + g0,
-                                a_zp_global + (m0 + m) * n_groups_total + g0, n_groups_total,
-                                b_pack, wsum, c_acc + m * 16u, init);
-                        }
-                    }
-                    for (size_t m = 0; m < mc; m++) {
-                        float *crow = c_acc + m * 16u;
-                        if (__builtin_expect(row_bad_global[m0 + m], 0))
-                            vnni_fallback_linear_row(x, wd, m0 + m, K, n0, nc, crow);
-                        x86_store_linear_row(y, (m0 + m) * N, n0, nc, crow, scale, bias);
-                    }
-                }
-            } else {
-                memset(ta_bad, 0, mc);
-                for (size_t kb = 0; kb < k_blocks; kb++) {
-                    size_t k0 = kb * VNNI_KC;
-                    size_t kc = K - k0 < VNNI_KC ? K - k0 : VNNI_KC;
-                    size_t ng_kc = (kc + VNNI_G - 1u) / VNNI_G;
-                    size_t last_glen = kc - (ng_kc - 1u) * VNNI_G;
-                    size_t last_k4 = (last_glen + 3u) / 4u;
-                    for (size_t m = 0; m < mc; m++) {
-                        int ok = vnni_quant_row_slice_tensor(
-                            x, (m0 + m) * K + k0, kc, ta_q + m * VNNI_KC,
-                            ta_sc + m * VNNI_KC_GROUPS, ta_zp + m * VNNI_KC_GROUPS);
-                        if (!ok) ta_bad[m] = 1;
-                    }
-                    int init = (kb == 0);
-                    for (size_t p = 0; p < p_cnt; p++) {
-                        size_t n0 = (p0 + p) * 16u;
-                        size_t nc = N - n0 < 16u ? N - n0 : 16u;
-                        vnni_pack_b16_panel(wd, K, n0, nc, k0, kc, b_pack, wsum);
-                        float *c_panel = c_acc + p * mc_pad * 16u;
-                        for (size_t m = 0; m < mc; m += 6u) {
-                            size_t mr = mc - m < 6u ? mc - m : 6u;
-                            vnni_gemm_mr16_kc(mr, ng_kc, last_k4, ta_q + m * VNNI_KC, VNNI_KC,
-                                              ta_sc + m * VNNI_KC_GROUPS,
-                                              ta_zp + m * VNNI_KC_GROUPS, VNNI_KC_GROUPS, b_pack,
-                                              wsum, c_panel + m * 16u, init);
-                        }
-                    }
-                }
-                for (size_t m = 0; m < mc; m++) {
-                    size_t row_off = (m0 + m) * N;
-                    int is_bad = ta_bad[m];
-                    for (size_t p = 0; p < p_cnt; p++) {
-                        size_t n0 = (p0 + p) * 16u;
-                        size_t nc = N - n0 < 16u ? N - n0 : 16u;
-                        float *crow = c_acc + (p * mc_pad + m) * 16u;
-                        if (__builtin_expect(is_bad, 0))
-                            vnni_fallback_linear_row(x, wd, m0 + m, K, n0, nc, crow);
-                        x86_store_linear_row(y, row_off, n0, nc, crow, scale, bias);
-                    }
-                }
-            }
-        }
-    }
+    if (prequant_a) velta_parallel_for(run_threads, M, vnni_linear_prequant_a_work, &job);
+    velta_parallel_for(run_threads, total_tasks, vnni_linear_tasks_work, &job);
     return NULL;
 }
 
@@ -1277,6 +1370,166 @@ static int vnni_im2col_direct_bf16_6rows(const tensor *x, size_t ic0, size_t H, 
     return 1;
 }
 
+typedef struct {
+    const kernel_call *c;
+    const tensor *x;
+    const int8_t *wd;
+    const float *scale;
+    const float *bias;
+    tensor *y;
+    uint8_t *aux_mem;
+    int8_t *b_global;
+    int32_t *ws_global;
+    size_t H, W, ow;
+    size_t kh, kw, sh, sw, pt, pl;
+    size_t c_in_g, c_out_g, K, M;
+    size_t n_panels, m_blocks, n_chunks, m6_total, k_blocks, n_groups_total;
+    size_t b_panel_bytes;
+    size_t aq_bytes, af_bytes, abad_bytes, b_local_bytes, ws_local_bytes, t_bytes;
+    int prepack_b;
+} vnni_conv_job;
+
+static void vnni_conv_prepack_b_work(size_t start, size_t end, int tid, void *arg) {
+    (void)tid;
+    const vnni_conv_job *j = (const vnni_conv_job *)arg;
+    const int8_t *wd = j->wd;
+    int8_t *b_global = j->b_global;
+    int32_t *ws_global = j->ws_global;
+    size_t k_blocks = j->k_blocks, n_panels = j->n_panels;
+    size_t K = j->K, c_out_g = j->c_out_g;
+    size_t b_panel_bytes = j->b_panel_bytes, n_groups_total = j->n_groups_total;
+
+    for (size_t item = start; item < end; item++) {
+        size_t gp = item / k_blocks;
+        size_t kb = item % k_blocks;
+        size_t g = gp / n_panels;
+        size_t p = gp % n_panels;
+        size_t k0 = kb * VNNI_KC;
+        size_t kc = K - k0 < VNNI_KC ? K - k0 : VNNI_KC;
+        size_t g0 = kb * VNNI_KC_GROUPS;
+        size_t n0 = g * c_out_g + p * 16u;
+        size_t oc_g_end = (g + 1u) * c_out_g;
+        size_t nc = oc_g_end - n0 < 16u ? oc_g_end - n0 : 16u;
+        vnni_pack_b16_panel(wd, K, n0, nc, k0, kc,
+                            b_global + gp * b_panel_bytes + g0 * 1024u,
+                            ws_global + (gp * n_groups_total + g0) * 16u);
+    }
+}
+
+static void vnni_conv_im2col_tasks_work(size_t start, size_t end, int tid, void *arg) {
+    const vnni_conv_job *j = (const vnni_conv_job *)arg;
+    const kernel_call *c = j->c;
+    const tensor *x = j->x;
+    const int8_t *wd = j->wd;
+    const float *scale = j->scale, *bias = j->bias;
+    tensor *y = j->y;
+    const int8_t *b_global = j->b_global;
+    const int32_t *ws_global = j->ws_global;
+    size_t H = j->H, W = j->W, ow = j->ow;
+    size_t kh = j->kh, kw = j->kw, sh = j->sh, sw = j->sw, pt = j->pt, pl = j->pl;
+    size_t c_in_g = j->c_in_g, c_out_g = j->c_out_g, K = j->K, M = j->M;
+    size_t n_panels = j->n_panels, m_blocks = j->m_blocks, n_chunks = j->n_chunks;
+    size_t m6_total = j->m6_total, k_blocks = j->k_blocks, n_groups_total = j->n_groups_total;
+    size_t b_panel_bytes = j->b_panel_bytes;
+    int prepack_b = j->prepack_b;
+
+    uint8_t *t_ws = j->aux_mem + (size_t)tid * j->t_bytes;
+    uint8_t *a_q = t_ws;
+    float *a_sc = (float *)(t_ws + j->aq_bytes);
+    int32_t *a_zp = (int32_t *)(t_ws + j->aq_bytes + j->af_bytes);
+    uint8_t *row_bad = t_ws + j->aq_bytes + 2u * j->af_bytes;
+    int8_t *b_pack = (int8_t *)(row_bad + j->abad_bytes);
+    int32_t *wsum = (int32_t *)(b_pack + j->b_local_bytes);
+    float *c_acc = (float *)((uint8_t *)wsum + j->ws_local_bytes);
+    _Alignas(32) float im2col_buf[VNNI_KC * 6u + 8u];
+    memset(im2col_buf + VNNI_KC * 6u, 0, 8u * sizeof(float));
+
+    for (size_t task = start; task < end; task++) {
+        size_t g = task / (m_blocks * n_chunks);
+        size_t rem = task % (m_blocks * n_chunks);
+        size_t mb = rem / n_chunks;
+        size_t nc_i = rem % n_chunks;
+
+        size_t m0 = (mb * m6_total) / m_blocks * 6u;
+        size_t m1 = ((mb + 1u) * m6_total) / m_blocks * 6u;
+        if (m1 > M) m1 = M;
+        if (m0 >= m1) continue;
+        size_t mc = m1 - m0;
+        size_t mc_pad = ((mc + 5u) / 6u) * 6u;
+
+        size_t p0 = (nc_i * n_panels) / n_chunks;
+        size_t p1 = ((nc_i + 1u) * n_panels) / n_chunks;
+        size_t p_cnt = p1 - p0;
+        if (!p_cnt) continue;
+
+        size_t ic0 = g * c_in_g;
+        size_t oc_g_end = (g + 1u) * c_out_g;
+        memset(row_bad, 0, mc);
+
+        for (size_t kb = 0; kb < k_blocks; kb++) {
+            size_t k0 = kb * VNNI_KC;
+            size_t kc = K - k0 < VNNI_KC ? K - k0 : VNNI_KC;
+            size_t ng_kc = (kc + VNNI_G - 1u) / VNNI_G;
+            size_t last_glen = kc - (ng_kc - 1u) * VNNI_G;
+            size_t last_k4 = (last_glen + 3u) / 4u;
+            size_t g0 = kb * VNNI_KC_GROUPS;
+
+            for (size_t m = 0; m < mc; m += 6u) {
+                size_t mr = mc - m < 6u ? mc - m : 6u;
+                if (mr == 6u &&
+                    vnni_im2col_direct_bf16_6rows(
+                        x, ic0, H, W, kh, kw, sh, sw, pt, pl, ow, m0 + m, k0, kc,
+                        a_q + m * VNNI_KC, a_sc + m * VNNI_KC_GROUPS, a_zp + m * VNNI_KC_GROUPS,
+                        row_bad + m))
+                    continue;
+                x86_pack_im2col_a6(x, ic0, H, W, kh, kw, sh, sw, pt, pl, ow, m0 + m, mr, k0, kc,
+                                   im2col_buf);
+                vnni_transpose_quant_6rows(im2col_buf, mr, kc, a_q + m * VNNI_KC,
+                                           a_sc + m * VNNI_KC_GROUPS,
+                                           a_zp + m * VNNI_KC_GROUPS, row_bad + m);
+            }
+
+            int init = (kb == 0);
+            for (size_t p = 0; p < p_cnt; p++) {
+                size_t n0 = g * c_out_g + (p0 + p) * 16u;
+                size_t nc = oc_g_end - n0 < 16u ? oc_g_end - n0 : 16u;
+                const int8_t *bp;
+                const int32_t *ws;
+                if (prepack_b) {
+                    size_t gp = g * n_panels + p0 + p;
+                    bp = b_global + gp * b_panel_bytes + g0 * 1024u;
+                    ws = ws_global + (gp * n_groups_total + g0) * 16u;
+                } else {
+                    vnni_pack_b16_panel(wd, K, n0, nc, k0, kc, b_pack, wsum);
+                    bp = b_pack;
+                    ws = wsum;
+                }
+                float *c_panel = c_acc + p * mc_pad * 16u;
+                for (size_t m = 0; m < mc; m += 6u) {
+                    size_t mr = mc - m < 6u ? mc - m : 6u;
+                    vnni_gemm_mr16_kc(mr, ng_kc, last_k4, a_q + m * VNNI_KC, VNNI_KC,
+                                      a_sc + m * VNNI_KC_GROUPS, a_zp + m * VNNI_KC_GROUPS,
+                                      VNNI_KC_GROUPS, bp, ws, c_panel + m * 16u, init);
+                }
+            }
+        }
+
+        int any_bad = 0;
+        for (size_t m = 0; m < mc; m++) any_bad |= row_bad[m];
+        for (size_t p = 0; p < p_cnt; p++) {
+            size_t n0 = g * c_out_g + (p0 + p) * 16u;
+            size_t nc = oc_g_end - n0 < 16u ? oc_g_end - n0 : 16u;
+            float *c_panel = c_acc + p * mc_pad * 16u;
+            if (__builtin_expect(any_bad, 0)) {
+                for (size_t m = 0; m < mc; m++)
+                    if (row_bad[m])
+                        vnni_fallback_conv_pixel(c, g, m0 + m, n0, nc, c_panel + m * 16u);
+            }
+            x86_conv_store_c16(y, M, m0, mc, n0, nc, c_panel, scale, bias);
+        }
+    }
+}
+
 static const char *vnni_conv_im2col(const kernel_call *c) {
     const step *s = c->s;
     const tensor *x = c->in[0], *w = &s->weight;
@@ -1342,135 +1595,48 @@ static const char *vnni_conv_im2col(const kernel_call *c) {
     int8_t *b_global = prepack_b ? (int8_t *)(aux_mem + all_thread_bytes) : NULL;
     int32_t *ws_global = prepack_b ? (int32_t *)(aux_mem + all_thread_bytes + b_all_bytes) : NULL;
 
-#ifdef _OPENMP
-#pragma omp parallel num_threads(run_threads) if (run_threads > 1)
-#endif
-    {
-        if (prepack_b) {
-            size_t pack_items = total_panels * k_blocks;
-#ifdef _OPENMP
-#pragma omp for schedule(static)
-#endif
-            for (size_t item = 0; item < pack_items; item++) {
-                size_t gp = item / k_blocks;
-                size_t kb = item % k_blocks;
-                size_t g = gp / n_panels;
-                size_t p = gp % n_panels;
-                size_t k0 = kb * VNNI_KC;
-                size_t kc = K - k0 < VNNI_KC ? K - k0 : VNNI_KC;
-                size_t g0 = kb * VNNI_KC_GROUPS;
-                size_t n0 = g * c_out_g + p * 16u;
-                size_t oc_g_end = (g + 1u) * c_out_g;
-                size_t nc = oc_g_end - n0 < 16u ? oc_g_end - n0 : 16u;
-                vnni_pack_b16_panel(wd, K, n0, nc, k0, kc,
-                                    b_global + gp * b_panel_bytes + g0 * 1024u,
-                                    ws_global + (gp * n_groups_total + g0) * 16u);
-            }
-        }
+    vnni_conv_job job = {
+        .c = c,
+        .x = x,
+        .wd = wd,
+        .scale = scale,
+        .bias = bias,
+        .y = y,
+        .aux_mem = aux_mem,
+        .b_global = b_global,
+        .ws_global = ws_global,
+        .H = H,
+        .W = W,
+        .ow = ow,
+        .kh = kh,
+        .kw = kw,
+        .sh = sh,
+        .sw = sw,
+        .pt = pt,
+        .pl = pl,
+        .c_in_g = c_in_g,
+        .c_out_g = c_out_g,
+        .K = K,
+        .M = M,
+        .n_panels = n_panels,
+        .m_blocks = m_blocks,
+        .n_chunks = n_chunks,
+        .m6_total = m6_total,
+        .k_blocks = k_blocks,
+        .n_groups_total = n_groups_total,
+        .b_panel_bytes = b_panel_bytes,
+        .aq_bytes = aq_bytes,
+        .af_bytes = af_bytes,
+        .abad_bytes = abad_bytes,
+        .b_local_bytes = b_local_bytes,
+        .ws_local_bytes = ws_local_bytes,
+        .t_bytes = t_bytes,
+        .prepack_b = prepack_b,
+    };
 
-        int tid = 0;
-#ifdef _OPENMP
-        tid = omp_get_thread_num();
-#endif
-        uint8_t *t_ws = aux_mem + (size_t)tid * t_bytes;
-        uint8_t *a_q = t_ws;
-        float *a_sc = (float *)(t_ws + aq_bytes);
-        int32_t *a_zp = (int32_t *)(t_ws + aq_bytes + af_bytes);
-        uint8_t *row_bad = t_ws + aq_bytes + 2u * af_bytes;
-        int8_t *b_pack = (int8_t *)(row_bad + abad_bytes);
-        int32_t *wsum = (int32_t *)(b_pack + b_local_bytes);
-        float *c_acc = (float *)((uint8_t *)wsum + ws_local_bytes);
-        _Alignas(32) float im2col_buf[VNNI_KC * 6u + 8u];
-        memset(im2col_buf + VNNI_KC * 6u, 0, 8u * sizeof(float));
-
-#ifdef _OPENMP
-#pragma omp for schedule(static) nowait
-#endif
-        for (size_t task = 0; task < total_tasks; task++) {
-            size_t g = task / (m_blocks * n_chunks);
-            size_t rem = task % (m_blocks * n_chunks);
-            size_t mb = rem / n_chunks;
-            size_t nc_i = rem % n_chunks;
-
-            size_t m0 = (mb * m6_total) / m_blocks * 6u;
-            size_t m1 = ((mb + 1u) * m6_total) / m_blocks * 6u;
-            if (m1 > M) m1 = M;
-            if (m0 >= m1) continue;
-            size_t mc = m1 - m0;
-            size_t mc_pad = ((mc + 5u) / 6u) * 6u;
-
-            size_t p0 = (nc_i * n_panels) / n_chunks;
-            size_t p1 = ((nc_i + 1u) * n_panels) / n_chunks;
-            size_t p_cnt = p1 - p0;
-            if (!p_cnt) continue;
-
-            size_t ic0 = g * c_in_g;
-            size_t oc_g_end = (g + 1u) * c_out_g;
-            memset(row_bad, 0, mc);
-
-            for (size_t kb = 0; kb < k_blocks; kb++) {
-                size_t k0 = kb * VNNI_KC;
-                size_t kc = K - k0 < VNNI_KC ? K - k0 : VNNI_KC;
-                size_t ng_kc = (kc + VNNI_G - 1u) / VNNI_G;
-                size_t last_glen = kc - (ng_kc - 1u) * VNNI_G;
-                size_t last_k4 = (last_glen + 3u) / 4u;
-                size_t g0 = kb * VNNI_KC_GROUPS;
-
-                for (size_t m = 0; m < mc; m += 6u) {
-                    size_t mr = mc - m < 6u ? mc - m : 6u;
-                    if (mr == 6u &&
-                        vnni_im2col_direct_bf16_6rows(
-                            x, ic0, H, W, kh, kw, sh, sw, pt, pl, ow, m0 + m, k0, kc,
-                            a_q + m * VNNI_KC, a_sc + m * VNNI_KC_GROUPS, a_zp + m * VNNI_KC_GROUPS,
-                            row_bad + m))
-                        continue;
-                    x86_pack_im2col_a6(x, ic0, H, W, kh, kw, sh, sw, pt, pl, ow, m0 + m, mr, k0, kc,
-                                       im2col_buf);
-                    vnni_transpose_quant_6rows(im2col_buf, mr, kc, a_q + m * VNNI_KC,
-                                               a_sc + m * VNNI_KC_GROUPS,
-                                               a_zp + m * VNNI_KC_GROUPS, row_bad + m);
-                }
-
-                int init = (kb == 0);
-                for (size_t p = 0; p < p_cnt; p++) {
-                    size_t n0 = g * c_out_g + (p0 + p) * 16u;
-                    size_t nc = oc_g_end - n0 < 16u ? oc_g_end - n0 : 16u;
-                    const int8_t *bp;
-                    const int32_t *ws;
-                    if (prepack_b) {
-                        size_t gp = g * n_panels + p0 + p;
-                        bp = b_global + gp * b_panel_bytes + g0 * 1024u;
-                        ws = ws_global + (gp * n_groups_total + g0) * 16u;
-                    } else {
-                        vnni_pack_b16_panel(wd, K, n0, nc, k0, kc, b_pack, wsum);
-                        bp = b_pack;
-                        ws = wsum;
-                    }
-                    float *c_panel = c_acc + p * mc_pad * 16u;
-                    for (size_t m = 0; m < mc; m += 6u) {
-                        size_t mr = mc - m < 6u ? mc - m : 6u;
-                        vnni_gemm_mr16_kc(mr, ng_kc, last_k4, a_q + m * VNNI_KC, VNNI_KC,
-                                          a_sc + m * VNNI_KC_GROUPS, a_zp + m * VNNI_KC_GROUPS,
-                                          VNNI_KC_GROUPS, bp, ws, c_panel + m * 16u, init);
-                    }
-                }
-            }
-
-            int any_bad = 0;
-            for (size_t m = 0; m < mc; m++) any_bad |= row_bad[m];
-            for (size_t p = 0; p < p_cnt; p++) {
-                size_t n0 = g * c_out_g + (p0 + p) * 16u;
-                size_t nc = oc_g_end - n0 < 16u ? oc_g_end - n0 : 16u;
-                float *c_panel = c_acc + p * mc_pad * 16u;
-                if (__builtin_expect(any_bad, 0)) {
-                    for (size_t m = 0; m < mc; m++)
-                        if (row_bad[m])
-                            vnni_fallback_conv_pixel(c, g, m0 + m, n0, nc, c_panel + m * 16u);
-                }
-                x86_conv_store_c16(y, M, m0, mc, n0, nc, c_panel, scale, bias);
-            }
-        }
-    }
+    if (prepack_b)
+        velta_parallel_for(run_threads, total_panels * k_blocks, vnni_conv_prepack_b_work, &job);
+    velta_parallel_for(run_threads, total_tasks, vnni_conv_im2col_tasks_work, &job);
     return NULL;
 }
 
