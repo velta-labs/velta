@@ -555,6 +555,62 @@ class TestActivationsAndNorms(unittest.TestCase):
         with self.assertRaisesRegex(NotImplementedError, "inplace"):
             velta.compile(nn.Hardswish(inplace=True), (torch.randn(1, 4),))
 
+    def test_avgpool_functional_norms_and_interpolate(self):
+        class VisionDecoder(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.pool = nn.AvgPool2d(kernel_size=2, stride=2)
+                self.up = nn.Upsample(
+                    scale_factor=2, mode="bilinear", align_corners=False
+                )
+                self.gn_w = nn.Parameter(torch.linspace(0.5, 1.5, 4))
+                self.gn_b = nn.Parameter(torch.linspace(-0.2, 0.2, 4))
+                self.ln_w = nn.Parameter(torch.linspace(0.8, 1.2, 5))
+                self.ln_b = nn.Parameter(torch.linspace(-0.1, 0.1, 5))
+
+            def forward(self, x, seq):
+                a = self.pool(x)
+                b = F.avg_pool2d(x, kernel_size=3, stride=2, padding=1)
+                a = self.up(a)
+                b = F.interpolate(b, size=(6, 8), mode="bilinear", align_corners=True)
+                c = F.interpolate(x, size=(6, 8), mode="nearest")
+                feat = F.group_norm(a + b + c, 2, self.gn_w, self.gn_b, eps=1e-5)
+                seq_up = F.interpolate(
+                    seq, scale_factor=1.5, mode="linear", align_corners=False
+                )
+                seq_ln = F.layer_norm(
+                    seq_up.transpose(1, 2), (5,), self.ln_w, self.ln_b
+                )
+                return feat.mean((2, 3)) + seq_ln[:, 0, :4]
+
+        torch.manual_seed(5)
+        model = VisionDecoder().eval()
+        img = torch.randn(1, 4, 6, 8)
+        seq = torch.randn(1, 5, 4)
+        for arith, tol in (("float32", 1e-5), ("bf16-int8", 5e-2)):
+            with self.subTest(arithmetic=arith):
+                p = velta.compile(model, (img, seq), arithmetic=arith)
+                torch.testing.assert_close(
+                    p(img, seq), model(img, seq), atol=tol, rtol=tol
+                )
+
+        # Reject unsupported AvgPool2d and interpolate options cleanly.
+        with self.assertRaises(NotImplementedError):
+            velta.compile(nn.AvgPool2d(2, ceil_mode=True), (img,))
+        with self.assertRaises(NotImplementedError):
+            velta.compile(
+                nn.AvgPool2d(3, stride=2, padding=1, count_include_pad=False), (img,)
+            )
+
+        class Bicubic(nn.Module):
+            def forward(self, x):
+                return F.interpolate(
+                    x, size=(8, 8), mode="bicubic", align_corners=False
+                )
+
+        with self.assertRaises(NotImplementedError):
+            velta.compile(Bicubic(), (img,))
+
     def test_normalization(self):
         x = torch.tensor([[[0.0, 1e-4, 2e-4], [-1.0, 2.0, 3.0]]])
         for layer in (

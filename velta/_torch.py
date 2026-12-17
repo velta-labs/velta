@@ -250,6 +250,7 @@ def _layer(layer, name: str, fresh: bool, parameter) -> Operation | None:
 
 _FUNCTIONS = {
     F.max_pool2d: nn.MaxPool2d,
+    F.avg_pool2d: nn.AvgPool2d,
     F.adaptive_avg_pool2d: nn.AdaptiveAvgPool2d,
     F.relu: nn.ReLU,
     F.relu6: nn.ReLU6,
@@ -447,6 +448,29 @@ def _cat(tensors, dim=0):
     return Concat(dim), tensors
 
 
+def _layer_norm_fn(input, normalized_shape, weight=None, bias=None, eps=1e-5):
+    return ("f_layer_norm", (normalized_shape, weight, bias, eps)), (input,)
+
+
+def _group_norm_fn(input, num_groups, weight=None, bias=None, eps=1e-5):
+    return ("f_group_norm", (num_groups, weight, bias, eps)), (input,)
+
+
+def _interpolate_fn(
+    input,
+    size=None,
+    scale_factor=None,
+    mode="nearest",
+    align_corners=None,
+    recompute_scale_factor=None,
+    antialias=False,
+):
+    return (
+        "interpolate",
+        (size, scale_factor, mode, align_corners, recompute_scale_factor, antialias),
+    ), (input,)
+
+
 def _call(target, args, kwargs):
     try:
         if target is F.scaled_dot_product_attention:
@@ -455,6 +479,12 @@ def _call(target, args, kwargs):
             layer, args = _index_copy(*args, **kwargs)
         elif target is F.embedding:
             layer, args = _embedding(*args, **kwargs)
+        elif target is F.layer_norm:
+            layer, args = _layer_norm_fn(*args, **kwargs)
+        elif target is F.group_norm:
+            layer, args = _group_norm_fn(*args, **kwargs)
+        elif target is F.interpolate:
+            layer, args = _interpolate_fn(*args, **kwargs)
         elif target in ("unsqueeze", torch.unsqueeze):
             layer, args = _unsqueeze(*args, **kwargs)
         elif target in ("transpose", torch.transpose):
@@ -868,45 +898,296 @@ def capture(model: nn.Module, specs: tuple[Input, ...]):
                     fresh.add(node)
                 values[node] = y
                 continue
-            if type(layer) is nn.GroupNorm:
+            if type(layer) is nn.GroupNorm or (
+                isinstance(layer, tuple) and layer[0] == "f_group_norm"
+            ):
+                if type(layer) is nn.GroupNorm:
+                    num_groups = layer.num_groups
+                    eps = float(layer.eps)
+                    w_node = layer.weight if layer.affine else None
+                    b_node = layer.bias if layer.affine else None
+                    expected_c = layer.num_channels
+                else:
+                    num_groups, w_arg, b_arg, eps_raw = layer[1]
+                    if type(num_groups) is not int or num_groups < 1:
+                        raise ValueError(f"{name} num_groups must be a positive int")
+                    eps = float(eps_raw)
+                    w_node = (
+                        None
+                        if w_arg is None
+                        else (
+                            operator.attrgetter(w_arg.target)(model)
+                            if isinstance(w_arg, fx.Node) and w_arg.op == "get_attr"
+                            else None
+                        )
+                    )
+                    if w_arg is not None and w_node is None:
+                        raise NotImplementedError(f"{name} weight must be frozen")
+                    b_node = (
+                        None
+                        if b_arg is None
+                        else (
+                            operator.attrgetter(b_arg.target)(model)
+                            if isinstance(b_arg, fx.Node) and b_arg.op == "get_attr"
+                            else None
+                        )
+                    )
+                    if b_arg is not None and b_node is None:
+                        raise NotImplementedError(f"{name} bias must be frozen")
+                    expected_c = None
                 x_id = value(args[0])
                 in_shape = shapes[x_id]
-                if (
-                    len(in_shape) < 2
-                    or in_shape[0] != 1
-                    or in_shape[1] != layer.num_channels
-                ):
+                if len(in_shape) < 2 or in_shape[0] != 1:
                     raise ValueError(
-                        f"{name} expects (1, {layer.num_channels}, ...) input, got {in_shape}"
+                        f"{name} expects (1, C, ...) input, got {in_shape}"
                     )
-                if layer.num_channels % layer.num_groups:
+                c_dim = in_shape[1]
+                if expected_c is not None and c_dim != expected_c:
+                    raise ValueError(
+                        f"{name} expects (1, {expected_c}, ...) input, got {in_shape}"
+                    )
+                if c_dim % num_groups:
                     raise ValueError(f"{name} num_groups must divide num_channels")
-                group_width = (layer.num_channels // layer.num_groups) * math.prod(
-                    in_shape[2:]
-                )
-                y = emit(Reshape((1, layer.num_groups, group_width)), x_id)
-                y = emit(
-                    Norm("layernorm", float(layer.eps), None, None, group_width), y
-                )
+                group_width = (c_dim // num_groups) * math.prod(in_shape[2:])
+                y = emit(Reshape((1, num_groups, group_width)), x_id)
+                y = emit(Norm("layernorm", eps, None, None, group_width), y)
                 y = emit(Reshape(in_shape), y)
-                if layer.affine:
-                    view = (1, layer.num_channels) + (1,) * (len(in_shape) - 2)
-                    if layer.weight is not None:
-                        _check_tensor(layer.weight, f"{name} weight")
-                        y = emit(
-                            "mul",
-                            y,
-                            param(
-                                layer.weight.detach().reshape(view), f"{name} weight"
-                            ),
+                view = (1, c_dim) + (1,) * (len(in_shape) - 2)
+                if w_node is not None:
+                    _check_tensor(w_node, f"{name} weight")
+                    if w_node.shape != (c_dim,):
+                        raise ValueError(
+                            f"Expected {name} weight shape {(c_dim,)}, got {tuple(w_node.shape)}"
                         )
-                    if layer.bias is not None:
-                        _check_tensor(layer.bias, f"{name} bias")
-                        y = emit(
-                            "add",
-                            y,
-                            param(layer.bias.detach().reshape(view), f"{name} bias"),
+                    y = emit(
+                        "mul",
+                        y,
+                        param(w_node.detach().reshape(view), f"{name} weight"),
+                    )
+                if b_node is not None:
+                    _check_tensor(b_node, f"{name} bias")
+                    if b_node.shape != (c_dim,):
+                        raise ValueError(
+                            f"Expected {name} bias shape {(c_dim,)}, got {tuple(b_node.shape)}"
                         )
+                    y = emit(
+                        "add",
+                        y,
+                        param(b_node.detach().reshape(view), f"{name} bias"),
+                    )
+                if len(node.users) == 1:
+                    fresh.add(node)
+                values[node] = y
+                continue
+            if isinstance(layer, tuple) and layer[0] == "f_layer_norm":
+                norm_shape, w_arg, b_arg, eps_raw = layer[1]
+                if type(norm_shape) is int:
+                    norm_shape = (norm_shape,)
+                elif isinstance(norm_shape, (list, tuple)):
+                    norm_shape = tuple(norm_shape)
+                else:
+                    raise NotImplementedError(
+                        f"{name} normalized_shape must be constant"
+                    )
+                if (
+                    len(norm_shape) != 1
+                    or type(norm_shape[0]) is not int
+                    or norm_shape[0] < 1
+                ):
+                    raise NotImplementedError(
+                        f"{name} only supports normalizing the last axis"
+                    )
+                width = norm_shape[0]
+                x_id = value(args[0])
+                if shapes[x_id][-1] != width:
+                    raise ValueError(
+                        f"{name} expects last dimension {width}, got {shapes[x_id]}"
+                    )
+                w_arr = None
+                if w_arg is not None:
+                    if not (isinstance(w_arg, fx.Node) and w_arg.op == "get_attr"):
+                        raise NotImplementedError(f"{name} weight must be frozen")
+                    w_arr = parameter(
+                        operator.attrgetter(w_arg.target)(model), f"{name} weight"
+                    )
+                    if w_arr.shape != (width,):
+                        raise ValueError(
+                            f"Expected {name} weight shape {(width,)}, got {w_arr.shape}"
+                        )
+                b_arr = None
+                if b_arg is not None:
+                    if not (isinstance(b_arg, fx.Node) and b_arg.op == "get_attr"):
+                        raise NotImplementedError(f"{name} bias must be frozen")
+                    b_arr = parameter(
+                        operator.attrgetter(b_arg.target)(model), f"{name} bias"
+                    )
+                    if b_arr.shape != (width,):
+                        raise ValueError(
+                            f"Expected {name} bias shape {(width,)}, got {b_arr.shape}"
+                        )
+                y = emit(Norm("layernorm", float(eps_raw), w_arr, b_arr, width), x_id)
+                if len(node.users) == 1:
+                    fresh.add(node)
+                values[node] = y
+                continue
+            if type(layer) is nn.AvgPool2d:
+                if layer.ceil_mode or layer.divisor_override is not None:
+                    raise NotImplementedError(
+                        f"{name} requires ceil_mode=False and divisor_override=None"
+                    )
+                kh, kw = spatial(layer.kernel_size)
+                sh, sw = (kh, kw) if layer.stride is None else spatial(layer.stride)
+                ph, pw = spatial(layer.padding)
+                if not layer.count_include_pad and (ph or pw):
+                    raise NotImplementedError(
+                        f"{name} with padding requires count_include_pad=True"
+                    )
+                if (
+                    kh < 1
+                    or kw < 1
+                    or sh < 1
+                    or sw < 1
+                    or ph < 0
+                    or pw < 0
+                    or ph > kh // 2
+                    or pw > kw // 2
+                ):
+                    raise ValueError(f"Unsupported {name} geometry")
+                x_id = value(args[0])
+                in_shape = shapes[x_id]
+                if len(in_shape) != 4 or in_shape[0] != 1 or in_shape[1] < 1:
+                    raise ValueError(
+                        f"{name} expects (1, C, H, W) input, got {in_shape}"
+                    )
+                c_dim = in_shape[1]
+                w_avg = np.full(
+                    (c_dim, 1, kh, kw), np.float32(1.0 / (kh * kw)), dtype=np.float32
+                )
+                y = emit(
+                    Projection(w_avg, None, (sh, sw), (ph, ph, pw, pw), c_dim), x_id
+                )
+                if len(node.users) == 1:
+                    fresh.add(node)
+                values[node] = y
+                continue
+            if type(layer) is nn.Upsample or (
+                isinstance(layer, tuple) and layer[0] == "interpolate"
+            ):
+                if type(layer) is nn.Upsample:
+                    size, scale_factor, mode, align_corners, recompute_sf, antialias = (
+                        layer.size,
+                        layer.scale_factor,
+                        layer.mode,
+                        layer.align_corners,
+                        layer.recompute_scale_factor,
+                        False,
+                    )
+                else:
+                    size, scale_factor, mode, align_corners, recompute_sf, antialias = (
+                        layer[1]
+                    )
+                if antialias:
+                    raise NotImplementedError(f"{name} requires antialias=False")
+                x_id = value(args[0])
+                in_shape = shapes[x_id]
+                if len(in_shape) == 4:
+                    if mode not in ("nearest", "bilinear"):
+                        raise NotImplementedError(
+                            f"{name} on 4D input supports mode 'nearest' or 'bilinear', got {mode!r}"
+                        )
+                elif len(in_shape) == 3:
+                    if mode not in ("nearest", "linear"):
+                        raise NotImplementedError(
+                            f"{name} on 3D input supports mode 'nearest' or 'linear', got {mode!r}"
+                        )
+                else:
+                    raise ValueError(
+                        f"{name} expects 3D (1, C, T) or 4D (1, C, H, W) input, got {in_shape}"
+                    )
+                if in_shape[0] != 1:
+                    raise ValueError(f"{name} requires batch size 1, got {in_shape}")
+                if mode == "nearest" and align_corners is not None:
+                    raise ValueError(
+                        f"{name} align_corners cannot be set for mode='nearest'"
+                    )
+                if (size is None) == (scale_factor is None):
+                    raise ValueError(
+                        f"{name} requires exactly one of size or scale_factor"
+                    )
+                n_sp = len(in_shape) - 2
+                in_sp = in_shape[2:]
+                if size is not None:
+                    out_sp = (size,) * n_sp if type(size) is int else tuple(size)
+                    if len(out_sp) != n_sp or any(
+                        type(d) is not int or d < 1 for d in out_sp
+                    ):
+                        raise ValueError(f"Invalid {name} size {size!r}")
+                else:
+                    sf = (
+                        (scale_factor,) * n_sp
+                        if _is_scalar(scale_factor)
+                        else tuple(scale_factor)
+                    )
+                    if len(sf) != n_sp or any(
+                        not _is_scalar(s) or not math.isfinite(s) or s <= 0 for s in sf
+                    ):
+                        raise ValueError(
+                            f"Invalid {name} scale_factor {scale_factor!r}"
+                        )
+                    out_sp = tuple(
+                        int(math.floor(d * float(s))) for d, s in zip(in_sp, sf)
+                    )
+                    if any(d < 1 for d in out_sp):
+                        raise ValueError(
+                            f"{name} output size must be positive, got {out_sp}"
+                        )
+                if any(d > 2048 for d in (*in_sp, *out_sp)):
+                    raise NotImplementedError(
+                        f"{name} spatial dimensions must be <= 2048"
+                    )
+                if recompute_sf is True and scale_factor is None:
+                    raise ValueError(
+                        f"{name} recompute_scale_factor requires scale_factor"
+                    )
+
+                def _resize_1d(l_in: int, l_out: int, sf_axis) -> np.ndarray:
+                    eye = torch.eye(l_in, dtype=torch.float32).unsqueeze(0)
+                    axis_mode = "nearest" if mode == "nearest" else "linear"
+                    ac = None if axis_mode == "nearest" else bool(align_corners)
+                    if sf_axis is None:
+                        mat = F.interpolate(
+                            eye, size=l_out, mode=axis_mode, align_corners=ac
+                        )
+                    else:
+                        mat = F.interpolate(
+                            eye,
+                            scale_factor=float(sf_axis),
+                            mode=axis_mode,
+                            align_corners=ac,
+                            recompute_scale_factor=recompute_sf,
+                        )
+                    return mat[0].T.contiguous().numpy()
+
+                y = x_id
+                if len(in_shape) == 3:
+                    if out_sp[0] != in_sp[0]:
+                        sf0 = None if size is not None else sf[0]
+                        y = emit(
+                            Projection(_resize_1d(in_sp[0], out_sp[0], sf0), None), y
+                        )
+                else:
+                    if out_sp[1] != in_sp[1]:
+                        sf1 = None if size is not None else sf[1]
+                        y = emit(
+                            Projection(_resize_1d(in_sp[1], out_sp[1], sf1), None), y
+                        )
+                    if out_sp[0] != in_sp[0]:
+                        sf0 = None if size is not None else sf[0]
+                        y = emit(Permute((0, 1, 3, 2)), y)
+                        y = emit(
+                            Projection(_resize_1d(in_sp[0], out_sp[0], sf0), None), y
+                        )
+                        y = emit(Permute((0, 1, 3, 2)), y)
                 if len(node.users) == 1:
                     fresh.add(node)
                 values[node] = y
