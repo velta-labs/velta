@@ -139,6 +139,9 @@ def affine(step, key, *, inverse=False):
     names = ("mean", "std") if mode == "MEAN_STD" else RANGES.get(mode)
     if names is None:
         raise ValueError(f"Unsupported normalization mode {mode} for {key!r}")
+    if stats and not any(k.startswith(f"{key}.") for k in stats):
+        # Matches LeRobot's NormalizerProcessorStep: absent feature stats are identity.
+        return Affine()
     missing = [f"{key}.{n}" for n in names if f"{key}.{n}" not in stats]
     if missing:
         raise ValueError(f"{mode} for {key!r} needs stats {', '.join(missing)}")

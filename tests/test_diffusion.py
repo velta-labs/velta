@@ -124,6 +124,33 @@ class TestDiffusion(unittest.TestCase):
                 y = program.run_numpy(*(x.numpy() for x in xs))
                 np.testing.assert_allclose(y, eager.numpy(), atol=1e-5, rtol=0)
 
+    def test_resize_shape(self):
+        import torch
+
+        from velta.lerobot import _diffusion as diffusion
+
+        for options in (
+            {"resize_shape": (44, 44), "crop_shape": (40, 40)},
+            {"resize_shape": (36, 36), "crop_shape": None},
+        ):
+            with (
+                self.subTest(**options),
+                torch.random.fork_rng(devices=[]),
+                torch.no_grad(),
+                TemporaryDirectory() as checkpoint,
+            ):
+                torch.manual_seed(4)
+                diffusion.save_sample(diffusion.sample(**options), checkpoint)
+                model, inputs = diffusion.whole_policy(checkpoint, fixed_noise_seed=5)
+                xs = diffusion.random_inputs(model, inputs)
+                policy = diffusion.load(checkpoint)
+                eager = diffusion.reference(
+                    policy, checkpoint, model.keys, *xs, noise=model.noise
+                )
+                program = velta.compile(model, xs)
+                y = program.run_numpy(*(x.numpy() for x in xs))
+                np.testing.assert_allclose(y, eager.numpy(), atol=1e-5, rtol=0)
+
     def test_unsupported(self):
         from velta.lerobot import _diffusion as diffusion
 
@@ -135,11 +162,6 @@ class TestDiffusion(unittest.TestCase):
         policy.diffusion.noise_scheduler.register_to_config(thresholding=True)
         with self.assertRaisesRegex(ValueError, "thresholding"):
             diffusion.schedule(policy.diffusion)
-        with TemporaryDirectory() as checkpoint:
-            policy = diffusion.sample(resize_shape=(40, 40))
-            diffusion.save_sample(policy, checkpoint)
-            with self.assertRaisesRegex(ValueError, "resize_shape"):
-                diffusion.whole_policy(checkpoint)
 
     def test_export_command(self):
         from velta.__main__ import main

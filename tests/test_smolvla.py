@@ -140,17 +140,26 @@ class TestWholePolicy(unittest.TestCase):
             ("MIN_MAX", {"min": lo, "max": hi}, 2 * (x - low) / span - 1),
             ("QUANTILES", {"q01": lo, "q99": hi}, 2 * (x - low) / span - 1),
             ("IDENTITY", {}, x),
+            ("MEAN_STD", {"other.mean": lo}, x),
         )
         for mode, values, expected in cases:
-            stats = {f"observation.state.{k}": v for k, v in values.items()}
+            stats = {
+                (k if "." in k else f"observation.state.{k}"): v
+                for k, v in values.items()
+            }
             step = stats_step(mode, **stats)
-            with self.subTest(mode=mode):
+            with self.subTest(mode=mode, has_stats=bool(values)):
                 y = affine(step, "observation.state")(x)
                 torch.testing.assert_close(y, expected, rtol=1e-6, atol=1e-6)
                 back = affine(step, "observation.state", inverse=True)(y)
                 torch.testing.assert_close(back[:, 1:], x[:, 1:], rtol=1e-5, atol=1e-5)
         for step, key, message in (
             (stats_step("MEAN_STD"), "observation.state", "needs stats"),
+            (
+                stats_step("MEAN_STD", **{"observation.state.mean": lo}),
+                "observation.state",
+                "needs stats",
+            ),
             (stats_step("QUANTILE99"), "action", "Unsupported normalization"),
             (stats_step("IDENTITY"), "observation.image", "no feature"),
             (
@@ -254,3 +263,253 @@ class TestWholePolicy(unittest.TestCase):
         torch.testing.assert_close(model(*self.inputs[:3]), expected)
         y = program.run_numpy(*(x.numpy() for x in self.inputs[:3]))
         torch.testing.assert_close(torch.from_numpy(y), expected)
+
+    def test_resize_with_pad(self):
+        from velta.lerobot._smolvla import ResizeWithPad, make_resizer
+
+        for shape, target in (
+            ((48, 64), (64, 64)),
+            ((64, 48), (64, 64)),
+            ((80, 60), (64, 64)),
+            ((32, 32), (64, 64)),
+            ((64, 64), (64, 64)),
+        ):
+            with self.subTest(shape=shape, target=target):
+                x = torch.rand(1, 3, *shape)
+                resizer = make_resizer(shape, target)
+                h, w = shape
+                th, tw = target
+                ratio = max(w / tw, h / th)
+                rh, rw = int(h / ratio), int(w / ratio)
+                resized = F.interpolate(
+                    x, size=(rh, rw), mode="bilinear", align_corners=False
+                )
+                expected = F.pad(resized, (tw - rw, 0, th - rh, 0), value=0.0)
+                torch.testing.assert_close(resizer(x), expected, atol=1e-6, rtol=0)
+                if not isinstance(resizer, nn.Identity):
+                    program = velta.compile(resizer, (x,))
+                    y = program.run_numpy(x.numpy())
+                    np.testing.assert_allclose(y, expected.numpy(), atol=1e-6, rtol=0)
+                if shape != target and target != (2 * h, 2 * w):
+                    self.assertIsInstance(resizer, ResizeWithPad)
+
+    def test_generalized_smolvla_layouts(self):
+        """SO-100 (1 cam, 48x64 -> 64x64, 6-DOF, 0.75x expert) & 3-cam smolvla_base."""
+        from velta.lerobot import _processors as lu
+        from velta.lerobot._smolvla import (
+            Prefix,
+            Step,
+            Vision,
+            WholePolicy,
+            make_resizer,
+            whole_policy,
+        )
+
+        def write_safetensors(path, arrays):
+            header = {}
+            blobs = []
+            offset = 0
+            for name, arr in arrays.items():
+                raw = np.ascontiguousarray(arr, dtype="<f4").tobytes()
+                header[name] = {
+                    "dtype": "F32",
+                    "shape": list(arr.shape),
+                    "data_offsets": [offset, offset + len(raw)],
+                }
+                blobs.append(raw)
+                offset += len(raw)
+            hbytes = json.dumps(header).encode()
+            with Path(path).open("wb") as file:
+                file.write(len(hbytes).to_bytes(8, "little") + hbytes + b"".join(blobs))
+
+        def make_checkpoint(
+            directory,
+            *,
+            cam_shapes,
+            state_dim,
+            action_dim,
+            chunk_size,
+            empty_cameras=0,
+            expert_width=44,
+            expert_mlp=128,
+            depth=2,
+            attention_mode="cross_attn",
+            every=2,
+        ):
+            directory = Path(directory)
+            # Tiny SmolVLA: dim=4, grid=8 (128x128), patch=16, scale_factor=4 -> 4 img tokens/cam.
+            vis = Vision(dim=4, grid=8, depth=1).eval()
+            cross_layers = [
+                ("cross" in attention_mode) and not (every > 0 and i % every == 0)
+                for i in range(depth)
+            ]
+            # Prefix length doesn't affect weights; use a dummy length=16 to generate weights.
+            stp = Step(
+                16,
+                dim=4,
+                depth=depth,
+                chunk=chunk_size,
+                width=expert_width,
+                hidden=expert_mlp,
+                max_action_dim=16,
+                cross_layers=cross_layers,
+            ).eval()
+            pfx = Prefix(
+                16,
+                stp.layers,
+                dim=4,
+                max_state_dim=16,
+                cross_layers=cross_layers,
+            ).eval()
+            embed = torch.randn(32, 60)
+
+            vlm = "model.vlm_with_expert.vlm.model."
+            exp = "model.vlm_with_expert.lm_expert."
+            v = vlm + "vision_model."
+            weights = {}
+
+            def add(module, prefix):
+                for k, t in module.state_dict().items():
+                    weights[prefix + k] = t.detach().numpy()
+
+            add(vis.patch, v + "embeddings.patch_embedding.")
+            add(vis.position, v + "embeddings.position_embedding.")
+            add(vis.layers, v + "encoder.layers.")
+            add(vis.post, v + "post_layernorm.")
+            add(vis.proj, vlm + "connector.modality_projection.proj.")
+            add(pfx.layers, vlm + "text_model.layers.")
+            add(pfx.state_proj, "model.state_proj.")
+            for name, module in stp.named_children():
+                path = exp if name in ("layers", "norm") else "model."
+                add(module, path + name + ".")
+            weights[vlm + "text_model.embed_tokens.weight"] = embed.numpy()
+            write_safetensors(directory / "model.safetensors", weights)
+
+            input_features = {
+                f"observation.images.cam{i}": {"type": "VISUAL", "shape": [3, *hw]}
+                for i, hw in enumerate(cam_shapes)
+            }
+            for i in range(empty_cameras):
+                input_features[f"observation.images.empty_camera_{i}"] = {
+                    "type": "VISUAL",
+                    "shape": [3, 480, 640],
+                }
+            input_features["observation.state"] = {
+                "type": "STATE",
+                "shape": [state_dim],
+            }
+            config = {
+                "type": "smolvla",
+                "n_obs_steps": 1,
+                "input_features": input_features,
+                "output_features": {
+                    "action": {"type": "ACTION", "shape": [action_dim]}
+                },
+                "chunk_size": chunk_size,
+                "n_action_steps": chunk_size,
+                "max_state_dim": 16,
+                "max_action_dim": 16,
+                "resize_imgs_with_padding": [128, 128],
+                "empty_cameras": empty_cameras,
+                "num_steps": 2,
+                "attention_mode": attention_mode,
+                "self_attn_every_n_layers": every,
+            }
+            (directory / "config.json").write_text(json.dumps(config))
+            norm_stats = {
+                "observation.state.mean": np.zeros(state_dim, dtype="f4"),
+                "observation.state.std": np.ones(state_dim, dtype="f4"),
+                "action.mean": np.zeros(action_dim, dtype="f4"),
+                "action.std": np.ones(action_dim, dtype="f4"),
+            }
+            write_safetensors(directory / "stats.safetensors", norm_stats)
+            pre = {
+                "steps": [
+                    {
+                        "registry_name": "normalizer_processor",
+                        "state_file": "stats.safetensors",
+                        "config": {
+                            "features": input_features,
+                            "norm_map": {"VISUAL": "IDENTITY", "STATE": "MEAN_STD"},
+                            "eps": 1e-8,
+                        },
+                    }
+                ]
+            }
+            post = {
+                "steps": [
+                    {
+                        "registry_name": "unnormalizer_processor",
+                        "state_file": "stats.safetensors",
+                        "config": {
+                            "features": config["output_features"],
+                            "norm_map": {"ACTION": "MEAN_STD"},
+                            "eps": 1e-8,
+                        },
+                    }
+                ]
+            }
+            (directory / "policy_preprocessor.json").write_text(json.dumps(pre))
+            (directory / "policy_postprocessor.json").write_text(json.dumps(post))
+
+        cases = (
+            # SO-100/SO-101 style: 1 non-square camera + 2 empty camera slots, 6-DOF, 0.75x width.
+            dict(
+                cam_shapes=[(48, 64)],
+                state_dim=6,
+                action_dim=6,
+                chunk_size=4,
+                empty_cameras=2,
+                expert_width=44,
+                expert_mlp=128,
+            ),
+            # smolvla_base style: 3 square cameras, 6-DOF, pure self_attn mode.
+            dict(
+                cam_shapes=[(64, 64), (64, 64), (128, 128)],
+                state_dim=6,
+                action_dim=6,
+                chunk_size=5,
+                empty_cameras=0,
+                expert_width=44,
+                expert_mlp=128,
+                attention_mode="self_attn",
+            ),
+            # Full state_dim == max_state_dim (zero padding).
+            dict(
+                cam_shapes=[(64, 64)],
+                state_dim=16,
+                action_dim=16,
+                chunk_size=3,
+                empty_cameras=1,
+            ),
+        )
+        for case in cases:
+            with (
+                self.subTest(**case),
+                torch.random.fork_rng(devices=[]),
+                torch.no_grad(),
+                TemporaryDirectory() as tmp,
+            ):
+                torch.manual_seed(7)
+                make_checkpoint(tmp, **case)
+                model, inputs = whole_policy(tmp, token_length=3, fixed_noise_seed=0)
+                self.assertEqual(len(inputs), len(case["cam_shapes"]) + 2)
+                xs = [
+                    torch.rand(x.shape)
+                    if x.ndim == 4
+                    else (
+                        torch.randint(0, 32, x.shape, dtype=torch.int32)
+                        if x.dtype == torch.int32
+                        else torch.randn(x.shape)
+                    )
+                    for x in inputs
+                ]
+                program = velta.compile(model, tuple(xs), arithmetic="float32")
+                y = program.run_numpy(*(x.numpy() for x in xs))
+                expected = model(*xs).numpy()
+                self.assertEqual(y.shape, (1, case["chunk_size"], case["action_dim"]))
+                np.testing.assert_allclose(y, expected, atol=1e-5, rtol=0)
+        # Keep unused imports referenced cleanly if needed.
+        self.assertTrue(
+            callable(lu.affine) and callable(WholePolicy) and callable(make_resizer)
+        )

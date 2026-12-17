@@ -158,21 +158,43 @@ def lower(root, run):
         setattr(root.get_submodule(parent), child, new)
 
 
-class Encoder(nn.Module):
-    """LeRobot's RGB encoder in evaluation mode: center crop, ResNet, keypoints."""
+def _resize_matrix(size, target):
+    """(target, size) weights of torchvision.transforms.Resize (bilinear, antialias)."""
+    import torchvision.transforms as T
 
-    def __init__(self, encoder, crop, shape):
+    eye = torch.eye(size).reshape(1, size, 1, size)
+    return T.Resize((1, target))(eye).reshape(size, target).T
+
+
+class Encoder(nn.Module):
+    """LeRobot's RGB encoder in evaluation mode: resize, center crop, ResNet, keypoints."""
+
+    def __init__(self, encoder, resize, crop, shape):
         super().__init__()
         self.backbone, self.pool = encoder.backbone, encoder.pool
         self.out, self.relu = encoder.out, encoder.relu
-        self.crop = None
-        if crop is not None and tuple(crop) != tuple(shape):
+        self.rows = self.cols = self.crop = None
+        if resize is not None and tuple(resize) != tuple(shape):
+            rows_w = _resize_matrix(shape[0], resize[0])
+            cols_w = _resize_matrix(shape[1], resize[1])
+            if crop is not None and tuple(crop) != tuple(resize):
+                # Fold center crop directly into the separable resize weights.
+                top, left = (round((s - c) / 2) for s, c in zip(resize, crop))
+                rows_w = rows_w[top : top + crop[0]].contiguous()
+                cols_w = cols_w[left : left + crop[1]].contiguous()
+            self.rows = nn.Linear(shape[0], rows_w.shape[0], bias=False)
+            self.cols = nn.Linear(shape[1], cols_w.shape[0], bias=False)
+            self.rows.weight = nn.Parameter(rows_w, requires_grad=False)
+            self.cols.weight = nn.Parameter(cols_w, requires_grad=False)
+        elif crop is not None and tuple(crop) != tuple(shape):
             # torchvision's center crop rounds each offset half to even.
             top, left = (round((s - c) / 2) for s, c in zip(shape, crop))
             self.crop = top, top + crop[0], left, left + crop[1]
 
     def forward(self, x):
-        if self.crop is not None:
+        if self.cols is not None:
+            x = self.rows(self.cols(x).transpose(2, 3)).transpose(2, 3)
+        elif self.crop is not None:
             top, bottom, left, right = self.crop
             x = x[:, :, top:bottom, left:right]
         return self.relu(self.out(self.pool(self.backbone(x))))
@@ -298,7 +320,7 @@ class WholePolicy(nn.Module):
         lower(model, run)
         size = camera and camera.shape[1:]
         self.encoders = nn.ModuleList(
-            Encoder(e, config.crop_shape, size) for e in encoders
+            Encoder(e, config.resize_shape, config.crop_shape, size) for e in encoders
         )
         self.unet = Unet(model.unet)
         # Unused constants never enter the traced graph or the file.
@@ -381,8 +403,6 @@ def whole_policy(checkpoint, *, steps=None, fixed_noise_seed=None):
     """
     policy = load(checkpoint)
     config = policy.config
-    if config.resize_shape is not None:
-        raise ValueError("Unsupported resize_shape. Resize frames before export")
     pre = lerobot_utils.processor_step(
         checkpoint, "policy_preprocessor", "normalizer_processor"
     )
