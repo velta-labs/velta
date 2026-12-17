@@ -60,18 +60,18 @@ For single-input models, you can also pass a layer list as accepted by `x.sequen
 | Operation | Contract and limits |
 |---|---|
 | Linear | Applied on the last axis at every leading position |
-| Conv2d, Conv1d | Zero padding; `groups` divides input and output channels (includes depthwise). PyTorch `Conv1d` lowers to `(1, K)` `Conv2d` |
+| Conv2d, Conv1d, ConvTranspose1d | Zero padding; `groups` divides input and output channels (includes depthwise). PyTorch `Conv1d` and `ConvTranspose1d` lower to `(1, K)` `Conv2d` (polyphase decomposition for `ConvTranspose1d`) |
 | BatchNorm1d, BatchNorm2d | Eval mode with running stats (float64 fold -> float32). `BatchNorm2d` folds into an immediately preceding `Conv2d` (branching requires separate convs); `BatchNorm1d` lowers to channel-wise affine `mul + add` on `(1, C)` or `(1, C, T)` |
 | MaxPool2d, AvgPool2d | Stride defaults to kernel; padding ≤ `kernel // 2` per side; no `ceil_mode` or indices; `MaxPool2d` ignores padding and propagates NaNs; PyTorch `AvgPool2d` lowers to depthwise `Conv2d` (`count_include_pad=True` when padded, `divisor_override=None`) |
 | Global average | Mean over spatial axes `(2, 3)`, optional `keepdim=True` |
 | Interpolate, Upsample | PyTorch `F.interpolate` and `nn.Upsample` (`nearest`, 3D `linear`, 4D `bilinear`, `antialias=False`) lower to exact separable `Linear` maps (spatial dims ≤ 2048) |
 | LayerNorm, RMSNorm, GroupNorm | Last axis for LayerNorm/RMSNorm (`nn.LayerNorm`, `F.layer_norm`); PyTorch `GroupNorm` / `F.group_norm` lower to `Reshape -> LayerNorm -> Reshape` + affine |
-| ReLU, ReLU6, SiLU, Mish, Tanh, GELU, Sigmoid, Hardswish, Hardsigmoid, Clamp | GELU supports `approximate="none"` (erf) and `"tanh"`. PyTorch `Sigmoid` lowers via `tanh`; `Hardswish`/`Hardsigmoid` lower via `relu6`; `clamp(min, max)` supports finite scalar bounds |
+| ReLU, ReLU6, SiLU, Mish, Tanh, GELU, Sigmoid, Hardswish, Hardsigmoid, Clamp, Softmax | GELU supports `approximate="none"` (erf) and `"tanh"`. PyTorch `Sigmoid` lowers via `tanh`; `Hardswish`/`Hardsigmoid` lower via `relu6`; `clamp(min, max)` supports finite scalar bounds; `Softmax`/`F.softmax` (last axis, `M*S*S <= 1048576`) lowers via `Attention` |
 | Dropout | Eval mode only, Python float `p` in `[0, 1]`; omitted from graph |
 | `+`, `-`, `*`, `/`, unary `-` | Float tensors (including frozen constants), NumPy broadcasting; PyTorch accepts finite float/int scalars on `+`, `-`, `*`, and nonzero scalar divisors on `/` (no `alpha`) |
 | `<=` | Matching `float32`, `int32`, or `bool` tensors, broadcast to `bool` |
 | Reshape, flatten | At most one `-1` dim; flatten merges axes `1..-1` |
-| Permute, transpose, unsqueeze, cat | Batch axis stays first; `cat` joins ≥ 2 tensors on a non-batch axis |
+| Permute, transpose, unsqueeze, cat, pad | Batch axis stays first; `cat` joins ≥ 2 tensors on a non-batch axis; PyTorch `F.pad(..., mode="constant")` pads or crops non-batch axes |
 | Indexing | Ints, unit-step slices, and `...` on non-batch axes (slices copy; ints drop an axis; no `None` or tensor indexing) |
 | Embedding | Frozen `(V, E)` table maps `ids` to `(*ids.shape, E)`; every index must lie in `[0, V)`, including padding |
 
@@ -182,7 +182,7 @@ Use one `velta_ctx` per concurrent thread. Cancel the timer before calling `velt
 
 ### Python CLI (`velta` / `python -m velta`)
 
-`doctor`, `info`, `run`, and `bench` need only NumPy; `compile` requires PyTorch.
+- `doctor`, `info`, `run`, `bench`, `audit`, and `replay` need only NumPy; `compile` requires PyTorch (frozen `float16`/`bfloat16` checkpoints upcast losslessly to `float32`).
 
 ```sh
 velta doctor
@@ -198,6 +198,8 @@ velta run model.velta input.npz -o result.npz
 - **`info`** prints arithmetic, input/output dtypes, shapes, names, aliases, step/MAC counts, parameter/arena sizes, and parsed metadata.
 - **`run`** writes a new NPZ archive (default `outputs.npz`, positional keys `arr_0`, `arr_1`, ...) and prints 12-hex-digit SHA-256 prefixes per output. Supports `--overwrite` and `--simulate`.
 - **`bench`** generates inputs once (seed 0: standard normal floats, true masks, zero token IDs, consecutive cache-update indices), reports load time, runs `--warmup N` (default 3) and `--samples N` (default 30), and prints median/p95/p99 ms, Hz, peak RSS, and full output SHA-256 hashes.
+- **`audit`** runs `exact` vs `fast` drift, zero-NaN health, cross-device CPU-vs-GPU bit-exactness, and warm latency checks (`--max-drift FLOAT`, `--json REPORT.json`); exits 1 on failure for CI gates. Also available as `velta.audit()`.
+- **`replay`** replays a SHA-256-sealed `.vrec` log recorded by `velta.FlightRecorder` against a `.velta` file on any backend/device and verifies 0-ULP bit-identical output SHA-256 digests per tick (`--json REPORT.json`); exits 1 on any divergence. Also available as `velta.replay()`.
 
 Both `run` and `bench` accept `--device cpu|cuda|metal`, `--mode exact|fast`, `--threads T`, and `--backend native|numpy` using the same option rules as `velta.load`.
 
