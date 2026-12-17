@@ -853,6 +853,24 @@ static inline float4 gemv_load_x4(constant GemmArgs &a, bool x_vec, uint m, uint
                   readf(a.x, a.xtype, m * a.K + k + 2u), readf(a.x, a.xtype, m * a.K + k + 3u));
 }
 
+// Retry one row in group order so opposite contributions can cancel before overflow.
+static inline float gemv_q4_ordered(constant GemmArgs &a, const device uchar *wrow,
+                                    uint n, uint m, uint groups, uint lane) {
+    float acc = 0.0f;
+    for (uint g = 0; g < groups; g++) {
+        uint base = g * uint(M_Q4_GROUP);
+        float part = 0.0f;
+        for (uint j = lane; j < uint(M_Q4_GROUP) && base + j < a.K; j += 32u) {
+            uint k = base + j;
+            uchar byte = wrow[k >> 1];
+            float w = Q4_F32[(k & 1u) ? (byte >> 4) : (byte & 15u)];
+            part = fma(readf(a.x, a.xtype, m * a.K + k), w, part);
+        }
+        acc += simd_sum(part) * decode(a.qscale[n * groups + g]);
+    }
+    return acc;
+}
+
 kernel void k_gemv(constant GemmArgs &a [[buffer(0)]], uint3 group [[threadgroup_position_in_grid]],
                    uint sg [[simdgroup_index_in_threadgroup]],
                    uint lane [[thread_index_in_simdgroup]]) {
@@ -866,7 +884,7 @@ kernel void k_gemv(constant GemmArgs &a [[buffer(0)]], uint3 group [[threadgroup
 
     if (a.wtype == T_Q4) {
         // 8 lanes per group-64 (4 groups per SIMD step): vectorized uchar4 + ushort4 loads,
-        // 3-step 8-lane shuffle keeps exact unscaled group sums (zero overflow on huge scales).
+        // 3-step 8-lane shuffle sums each group before applying its scale.
         uint groups = (a.K + uint(M_Q4_GROUP) - 1u) / uint(M_Q4_GROUP), q4s = (a.K + 1u) / 2u;
         const device uchar *wrow = a.w + ulong(n) * q4s;
         bool q4_vec = x_vec && ((a.K & 7u) == 0u) && ((ulong(a.w) & 3u) == 0u);
@@ -935,6 +953,15 @@ kernel void k_gemv(constant GemmArgs &a [[buffer(0)]], uint3 group [[threadgroup
         if (M > 1u) acc1 = simd_sum(acc1);
         if (M > 2u) acc2 = simd_sum(acc2);
         if (M > 3u) acc3 = simd_sum(acc3);
+        // simd_sum broadcasts the result, so all lanes take the same branch.
+        bool bad = !isfinite(acc0) || (M > 1u && !isfinite(acc1)) ||
+                   (M > 2u && !isfinite(acc2)) || (M > 3u && !isfinite(acc3));
+        if (bad) {
+            acc0 = gemv_q4_ordered(a, wrow, n, 0u, groups, lane);
+            if (M > 1u) acc1 = gemv_q4_ordered(a, wrow, n, 1u, groups, lane);
+            if (M > 2u) acc2 = gemv_q4_ordered(a, wrow, n, 2u, groups, lane);
+            if (M > 3u) acc3 = gemv_q4_ordered(a, wrow, n, 3u, groups, lane);
+        }
     } else if (a.wtype == T_Q8 && (a.K & 3u) == 0u) {
         const device char4 *wrow = (const device char4 *)(a.w + ulong(n) * a.K);
         uint k4n = a.K >> 2;

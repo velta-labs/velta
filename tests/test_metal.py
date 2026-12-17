@@ -260,6 +260,24 @@ class TestMetal(unittest.TestCase):
                     y = p.run_native(x, device="metal", mode=mode)
                     np.testing.assert_array_equal(y.view("u4"), bits)
 
+    def test_q4_gemv_overflow_before_cancellation(self):
+        # 7 * (1 + 1/8 + ... + 1/8**8) rounds to 8 in float32. With scale
+        # 2**124 the groups give +A, -A, 0, 0, +A, -A for A = 2**127.
+        # Summing every fourth group first produces +inf and -inf.
+        codes = np.full((1, 384), 7, "i1")
+        w = _bf16.pack4(codes, np.full((1, 6), 0x7D80, "u2"))
+        signs = np.array([1, -1, 0, 0, 1, -1], "f4")
+        for m in range(1, 5):
+            with self.subTest(m=m):
+                x = np.zeros((1, m, 384), "f4")
+                x[0, -1].reshape(6, 64)[:, :9] = signs[:, None] * 0.125 ** np.arange(9)
+                p = build(
+                    "bf16-int4", (x,), [(ops.Projection(w, None), (0,))], frozen=True
+                )
+                expected = p.run_numpy(x)
+                np.testing.assert_array_equal(expected.view("u4"), 0)
+                check(expected, _native.run_metal_fast(p, x), "q4 gemv cancellation")
+
     @np.errstate(all="ignore")
     def test_norm_tiny_rows(self):
         # Squares below 2^-126 flush on the GPU. 2^-70 squared is an fp32
