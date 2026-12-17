@@ -10,6 +10,7 @@
 </p>
 
 <p align="center">
+  <a href="docs/manifesto.md">Why Velta</a> &ensp;
   <a href="https://velta.sh">Website</a> &ensp;
   <a href="docs/reference.md">Reference</a> &ensp;
   <a href="docs/architecture.md">Architecture</a> &ensp;
