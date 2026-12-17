@@ -80,7 +80,7 @@ endif
 all: $(LINK) velta-run
 
 PREFIX ?= /usr/local
-VERSION := $(shell sed -n 's/^#define VELTA_VERSION "\(.*\)"/\1/p' velta.h)
+VERSION := $(shell awk '/VELTA_VERSION/ { gsub(/"/, "", $$3); print $$3; exit }' velta.h)
 
 install: all
 	install -d "$(DESTDIR)$(PREFIX)/include" \
