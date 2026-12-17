@@ -152,32 +152,44 @@ jobs:
           path: wheelhouse/*.whl
 
   cuda-compile:
-    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        include:
+          - arch: x86_64
+            runner: ubuntu-24.04
+            cuda_archs: "80,86,87,89,90"
+          - arch: aarch64
+            runner: ubuntu-24.04-arm
+            cuda_archs: "87,90"
+    runs-on: ${{ matrix.runner }}
     container: nvidia/cuda:12.6.3-devel-ubuntu22.04
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
         with:
           python-version: "3.12"
-      - run: |
+      - env:
+          VELTA_CUDA_ARCHS: ${{ matrix.cuda_archs }}
+        run: |
           uv build --wheel packaging/cuda --out-dir dist
           uv run --no-project python - <<'PY'
-          import glob, subprocess, tempfile, zipfile
+          import glob, os, subprocess, tempfile, zipfile
           wheels = glob.glob("dist/velta_cuda-*.whl")
           assert len(wheels) == 1, wheels
+          expected = [f"sm_{a}" for a in os.environ["VELTA_CUDA_ARCHS"].split(",")]
           with zipfile.ZipFile(wheels[0]) as zf:
               assert "velta_cuda/libvelta_cuda.so" in zf.namelist(), zf.namelist()
               with tempfile.TemporaryDirectory() as tmp:
                   lib = zf.extract("velta_cuda/libvelta_cuda.so", tmp)
                   elf = subprocess.check_output(["cuobjdump", "--list-elf", lib], text=True)
                   ptx = subprocess.check_output(["cuobjdump", "--list-ptx", lib], text=True)
-                  for sm in ("sm_80", "sm_86", "sm_87", "sm_89", "sm_90"):
+                  for sm in expected:
                       assert sm in elf, (sm, elf)
                   assert "sm_90.ptx" in ptx, ptx
           PY
       - uses: actions/upload-artifact@v4
         with:
-          name: wheels-cuda-x86_64
+          name: wheels-cuda-${{ matrix.arch }}
           path: dist/velta_cuda-*.whl
 
   lerobot:

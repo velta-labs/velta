@@ -39,13 +39,13 @@ flowchart LR
 | Target | Location | Implementation | Verified hardware |
 |---|---|---|---|
 | x86-64 CPU | [`kernels/x86/`](../kernels/x86/) | AVX2 (INT8, INT4, FP32), FMA, optional AVX-VNNI for fast INT8 | Intel Core i7-12700KF |
-| ARM64 CPU | [`kernels/arm64/`](../kernels/arm64/) | NEON `exact` (no FMA) and `fast` (FMA), including vectorized INT4 | Apple M5, Raspberry Pi 4 |
-| NVIDIA GPU | [`kernels/cuda/`](../kernels/cuda/) | `libvelta_cuda.so` plugin (Ampere Tensor Cores, FlashAttention-2, CUDA Graphs) | RTX 3090 (`sm_86`; built for `sm_86`, `sm_87`) |
+| ARM64 CPU | [`kernels/arm64/`](../kernels/arm64/) | NEON `exact` (no FMA) and `fast` (FMA + runtime DotProd `sdot` for INT8 & INT4) | Apple M5, Raspberry Pi 4 |
+| NVIDIA GPU | [`kernels/cuda/`](../kernels/cuda/) | `libvelta_cuda.so` plugin (Ampere Tensor Cores, FlashAttention-2, CUDA Graphs) | RTX 3090 (`sm_80`–`sm_90` + `compute_90` PTX) |
 | Apple GPU | [`kernels/metal/`](../kernels/metal/) | `libvelta_metal.dylib` plugin (embedded shaders, `simdgroup_matrix`, FlashAttention) | Apple M5 |
 
 In [`kernels/x86/`](../kernels/x86/), `exact_avx2.c` includes five concern modules (`avx2_gemm.inc`, `avx2_conv.inc`, `avx2_attn.inc`, `avx2_reduce.inc`, `avx2_exact_only.inc`), compiled twice with `-ffp-contract=off` for `exact` and `-ffp-contract=fast` for `fast`. [`fast_vnni.c`](../kernels/x86/fast_vnni.c) adds dynamic per-group affine activation quantization when AVX-VNNI is detected at runtime.
 
-The CPU library (`libvelta.so.1` / `libvelta.1.dylib`) depends only on `libc`, `libm`, and optionally OpenMP. Internal symbols are hidden (`-fvisibility=hidden`), and GPU libraries never link into `libvelta`. Instead, [`runtime/backend.c`](../runtime/backend.c) opens GPU plugins via `dlopen` and checks both struct size and an automatic 64-bit header hash ([`runtime/abi.mk`](../runtime/abi.mk)) before calling into them.
+The CPU library (`libvelta.so.1` / `libvelta.1.dylib`) depends only on `libc`, `libm`, and POSIX threads (via the built-in C11 worker pool in [`runtime/pool.c`](../runtime/pool.c)—no OpenMP runtime). Internal symbols are hidden (`-fvisibility=hidden`), and GPU libraries never link into `libvelta`. Instead, [`runtime/backend.c`](../runtime/backend.c) opens GPU plugins via `dlopen` and checks both struct size and an automatic 64-bit header hash ([`runtime/abi.mk`](../runtime/abi.mk)) before calling into them.
 
 ## The `.velta` file
 
@@ -97,7 +97,7 @@ velta_ctx_free(ctx);
 velta_free(p);
 ```
 
-After the first call, steady-state CPU execution allocates zero heap memory. Use one context per concurrent thread. [`examples/cpp_minimal.cpp`](../examples/cpp_minimal.cpp) provides a complete C++17 example, and the reference includes a [ROS 2 callback sketch](reference.md#c-and-ros-2).
+After the first call, steady-state CPU execution allocates zero heap memory. Use one context per concurrent thread. [`examples/cpp_minimal.cpp`](../examples/cpp_minimal.cpp) provides a standalone C++17 runner, and [`examples/ros2_velta_node/`](../examples/ros2_velta_node/README.md) provides a buildable multi-camera ROS 2 C++17 policy node.
 
 On CUDA, each mode uploads weights once and replays a captured CUDA Graph on subsequent ticks. On Metal, each context copies weights once into shared unified memory and encodes an entire forward pass into one command buffer with minimal memory barriers.
 

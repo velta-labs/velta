@@ -21,7 +21,7 @@ Optional components:
 - **Apple Metal:** on macOS 15+ with Apple silicon, run `make -C kernels/metal`.
 - **LeRobot policies (Python 3.12+):** `uv pip install --torch-backend=cpu -e '.[lerobot]'`.
 
-See [native build options](docs/reference.md#velta-files-and-arithmetic) for macOS OpenMP and portable wheel flags.
+See [native build options](docs/reference.md#velta-files-and-arithmetic) for portable wheel flags and CPU kernel overrides.
 
 ## Required checks
 
@@ -69,7 +69,7 @@ See [bench/README.md](bench/README.md) for tolerance rules and model suites.
 
 Velta separates the small core from target-specific optimization code:
 
-**1. The core (`velta/` and `runtime/`).** Keep this code small, direct, and easy to audit. Do not add runtime dependencies: the Python package depends only on NumPy, and `libvelta` depends only on `libc`, `libm`, and optionally OpenMP. Keep model-specific code out of the shared planner. Any change to the [arithmetic contract](docs/arithmetic.md), v1 file format, or public C ABI ([`runtime/velta.h`](runtime/velta.h)) requires a clear rationale, tests, and updated docs.
+**1. The core (`velta/` and `runtime/`).** Keep this code small, direct, and easy to audit. Do not add runtime dependencies: the Python package depends only on NumPy, and `libvelta` depends only on `libc`, `libm`, and POSIX threads. Keep model-specific code out of the shared planner. Any change to the [arithmetic contract](docs/arithmetic.md), v1 file format, or public C ABI ([`runtime/velta.h`](runtime/velta.h)) requires a clear rationale, tests, and updated docs.
 
 **2. The kernel factory (`kernels/<arch>/`).** Target-specific optimizations live here and can be tuned aggressively. Each CPU kernel overrides an entry in [`runtime/dispatch.c`](runtime/dispatch.c), keeping the portable C reference as fallback. GPU backends stay isolated as `dlopen` plugins and never link into `libvelta`. Every kernel change must:
 
